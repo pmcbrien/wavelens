@@ -1,6 +1,8 @@
 # Two OTA app slots on a 4 MB module, with no SPIFFS partition (the firmware keeps its settings in NVS).
-# Same nvs / otadata / app0 offsets as min_spiffs.csv, so paired phones and settings survive a reflash,
-# but each app slot is 0x1F0000 (1,984 KB) instead of 0x1E0000 (1,920 KB). The C5 + CC1101 build needs it.
+# Same nvs / otadata / app0 offsets as min_spiffs.csv, so paired phones and settings survive an OTA or app-only
+# update. A browser flash writes the merged image from 0x0, which blanks NVS: pair the phone again after one.
+# Each app slot is 0x1F0000 (1,984 KB) instead of 0x1E0000 (1,920 KB). The C5 + CC1101 build needs it; the Pi admin
+# page recognises a C5 + CC1101 board by this slot size.
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x5000,
 otadata,  data, ota,     0xe000,   0x2000,

@@ -75,10 +75,53 @@ FW_VERSION = os.path.join(FW_DIR, "VERSION")
 FW_URL = "https://github.com/pmcbrien/wavelens/releases/download/firmware/wavelens-esp32.bin"
 # one app image per chip; FW_BIN (classic ESP32) is the one every release has
 FW_CHIPS = ("esp32", "esp32s3", "esp32c3", "esp32c5", "esp32c6")
+# module builds: optional in a release (CI drops one that doesn't build or doesn't fit), so never required
+FW_EXTRAS = ("esp32c5-cc1101",)
+# The C5 + CC1101 build has its own partition table (ota_nofs.csv) with 0x1F0000 app slots; nothing else uses it.
+# A C5 board whose ota_0 is this size is a C5 + CC1101 board.
+CC1101_SLOT = 0x1F0000
 
 
 def fw_bin_for(chip: str) -> str:
     return os.path.join(FW_DIR, f"wavelens-{chip}.bin")
+
+
+def ota0_size(table: bytes):
+    """Size of the ota_0 app partition in a raw ESP32 partition table (as read from 0x8000), or None.
+    Entries are 32 bytes: magic AA 50, type, subtype, offset, size. A table with no OTA slots (huge_app) has a
+    factory app (subtype 0x00) instead; that size is returned so a plain image is still checked against it."""
+    factory = None
+    for i in range(0, len(table) - 31, 32):
+        if table[i:i + 2] != b"\xaa\x50":
+            break
+        ptype, sub = table[i + 2], table[i + 3]
+        size = int.from_bytes(table[i + 8:i + 12], "little")
+        if ptype == 0 and sub == 0x10:
+            return size
+        if ptype == 0 and sub == 0x00 and factory is None:
+            factory = size
+    return factory
+
+
+def check_slot(table_path: str, image_path: str) -> int:
+    """`wavelens-admin --check-slot TABLE IMAGE`: 0 if IMAGE fits the board's first app slot, else 3 with a
+    plain-words reason. Run by the USB flash job between esptool's read of the table and its write."""
+    try:
+        with open(table_path, "rb") as f:
+            slot = ota0_size(f.read())
+        n = os.path.getsize(image_path)
+    except OSError as e:
+        print(f"could not check the board's partition table ({e}): use the browser flasher")
+        return 3
+    if slot is None:
+        print("this board has no partition table (blank or erased): flash the merged image, or use the browser flasher")
+        return 3
+    if n > slot:
+        print(f"refused: the image is {n:,} bytes but this board's app slot is {slot:,}. Writing it would overrun the "
+              "next slot and the board would not boot. Use the browser flasher: it writes the new partition table too.")
+        return 3
+    print(f"fits: {n:,} of {slot:,} bytes")
+    return 0
 FW_VERSION_URL = "https://github.com/pmcbrien/wavelens/releases/download/firmware/VERSION"
 # An uploaded .bin waits here for the flash. Not /tmp: a fixed name there let any local user plant the file
 # (or a symlink) that root then flashed or overwrote. A root-only directory on tmpfs; gone after a reboot.
@@ -3354,13 +3397,28 @@ restarts by itself afterwards.</p></div>
                 if path == "@installed":
                     # ask the board what it is (esptool prints "Chip is ESP32-C6 …" / "Chip type: ESP32-C6 …"), then
                     # flash the image built for that chip. A chip this release has no image for stops with a message.
+                    # Before writing at 0x10000, read the board's partition table: a C5 whose first slot is the
+                    # C5 + CC1101 size gets that build, and any image bigger than the slot is refused (it would run
+                    # into the next slot and the board would not boot).
                     pick = ('c=$("$@" --port "$P" chip_id 2>&1 | grep -oE "ESP32-(S3|C3|C5|C6)" | head -1 | tr -d - | tr A-Z a-z); '
-                            '[ -n "$c" ] || c=esp32; f="$D/wavelens-$c.bin"; '
-                            'if [ ! -f "$f" ]; then echo "no Spotter firmware for $c on this Pi yet: download it, or use the browser flasher"; exit 2; fi; '
-                            'echo "chip: $c -> $f"; "$@" --chip "$c" --port "$P" --baud 460800 write_flash $OTA 0x10000 "$f"')
+                            '[ -n "$c" ] || c=esp32; T=$(mktemp); '
+                            '"$@" --chip "$c" --port "$P" read_flash 0x8000 0xC00 "$T" >/dev/null 2>&1; '
+                            'if [ "$c" = esp32c5 ] && [ "$("$PY" "$ADMIN" --slot-size "$T")" = "$CC" ]; then c=esp32c5-cc1101; fi; '
+                            'f="$D/wavelens-$c.bin"; '
+                            'if [ ! -f "$f" ]; then rm -f "$T"; echo "no Spotter firmware for $c on this Pi yet: download it, or use the browser flasher"; exit 2; fi; '
+                            'echo "chip: $c -> $f"; "$PY" "$ADMIN" --check-slot "$T" "$f"; rc=$?; rm -f "$T"; [ $rc -eq 0 ] || exit 3; '
+                            'k=${c%%-*}; "$@" --chip "$k" --port "$P" --baud 460800 write_flash $OTA 0x10000 "$f"')
                     inner = ["/bin/sh", "-c", pick, "pick"] + tool
-                    argv = ["/bin/sh", "-c", pause, "sh", port, "env", f"P={port}", f"D={FW_DIR}",
-                            "OTA=" + " ".join(ota)] + inner
+                    argv = ["/bin/sh", "-c", pause, "sh", port, "env", f"P={port}", f"D={FW_DIR}", f"PY={sys.executable}",
+                            f"ADMIN={os.path.abspath(__file__)}", f"CC={CC1101_SLOT}", "OTA=" + " ".join(ota)] + inner
+                elif offset == "0x10000":
+                    # an app-only image: same partition-table check as above before anything is written
+                    app = ('T=$(mktemp); "$@" --chip auto --port "$P" read_flash 0x8000 0xC00 "$T" >/dev/null 2>&1; '
+                           '"$PY" "$ADMIN" --check-slot "$T" "$F"; rc=$?; rm -f "$T"; [ $rc -eq 0 ] || exit 3; '
+                           '"$@" --chip auto --port "$P" --baud 460800 write_flash $OTA 0x10000 "$F"')
+                    argv = ["/bin/sh", "-c", pause, "sh", port, "env", f"P={port}", f"F={path}", f"PY={sys.executable}",
+                            f"ADMIN={os.path.abspath(__file__)}", "OTA=" + " ".join(ota),
+                            "/bin/sh", "-c", app, "app"] + tool
                 else:
                     argv = ["/bin/sh", "-c", pause, "sh", port] + tool + ["--chip", "auto", "--port", port, "--baud", "460800",
                                                                          "write_flash"] + ota + [offset, path]
@@ -3410,6 +3468,17 @@ restarts by itself afterwards.</p></div>
             if read_text(again).strip() != read_text(got[0][0]).strip():
                 raise RuntimeError("a new firmware release was published during the download; "
                                    f"kept firmware {read_text(FW_VERSION).strip() or 'as it was'} - try again")
+            for c in FW_EXTRAS:              # optional: a release may leave a module build out
+                tmp = os.path.join(stage, os.path.basename(fw_bin_for(c)))
+                try:
+                    fetch(f"{base}/wavelens-{c}.bin", tmp)
+                    got.insert(1, (tmp, fw_bin_for(c)))
+                except RuntimeError:
+                    FLASH_JOB.lines.append(f"no {c} image in this release; removed any older one")
+                    try:
+                        os.remove(fw_bin_for(c))   # never keep an older module image under the new VERSION
+                    except OSError:
+                        pass
             got.append(got.pop(0))           # install VERSION last, once every image is in
             for tmp, dest in got:            # VERSION is last in the list, so it only changes once every image is in
                 os.replace(tmp, dest)
@@ -3466,6 +3535,15 @@ def main(argv):
             run(["systemctl", "restart", ADMIN_UNIT], timeout=20)   # drop live sessions too; harmless if not a service
         else:
             print(f"{ADMIN_JSON} does not exist; nothing to reset.")
+        return 0
+    if argv[:1] == ["--check-slot"] and len(argv) == 3:
+        return check_slot(argv[1], argv[2])
+    if argv[:1] == ["--slot-size"] and len(argv) == 2:
+        try:
+            with open(argv[1], "rb") as f:
+                print(ota0_size(f.read()) or "")
+        except OSError:
+            print("")
         return 0
     if "-h" in argv or "--help" in argv:
         print("usage: wavelens-admin [--reset-password]\n  WAVELENS_ADMIN_PORT=8080  listening port")
