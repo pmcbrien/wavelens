@@ -153,9 +153,162 @@ class NetTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_unknown_request(self):
-        self.run_cmd({"c": "net", "v": "forget", "ssid": "Example Home"})
+        self.run_cmd({"c": "net", "v": "rename", "ssid": "Example Home"})
         self.assertFalse(self.sent[-1]["ok"])
         self.assertEqual(self.calls, [])
+
+
+HOME, CAFE, HOT, AP = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
+                       "33333333-3333-4333-8333-333333333333", "44444444-4444-4444-8444-444444444444")
+
+
+class SavedNetworksTest(unittest.TestCase):
+    """Saved networks ({"v":"forget"}, {"v":"order"}, backups, moving off a backup). A fake NetworkManager
+    keeps the profiles: uuid -> [ssid, mode, priority, active]."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.b = load_bridge()
+
+    def setUp(self):
+        b = self.b
+        self.sent, self.calls = [], []
+        self.db = {HOME: ["Example Home", "infrastructure", 0, False], CAFE: ["Cafe: Guest", "infrastructure", 0, False],
+                   HOT: ["Pat's Phone", "infrastructure", -10, True], AP: ["Wavelens-Setup", "ap", 0, False]}
+        self.visible = "*:Pat's Phone:70:WPA2\n :Example Home:80:WPA2"
+        self.up_rc = 0
+        self.saved_attrs = (b.emit, b._nm, b.net_current, b.hello, b.shutil.which, b.NET_ON)
+        b.emit, b.hello = self.sent.append, (lambda: None)
+        b.shutil.which = lambda name: "/usr/bin/" + name
+        b.net_current = lambda: {"ssid": next((v[0] for v in self.db.values() if v[3]), ""), "ip": "192.0.2.10"}
+        b.NET_ON = True
+        b.NET["busy"], b.NET["last_join"] = "", 0.0
+        b.NET_WATCH["cool"], b.NET_WATCH["ticks"] = {}, 0
+
+        def esc(x):
+            return x.replace("\\", "\\\\").replace(":", "\\:")
+
+        def fake_nm(args, timeout=20.0):
+            self.calls.append(list(args))
+            if args[:5] == ["-t", "-f", "UUID,TYPE,AUTOCONNECT-PRIORITY,ACTIVE", "con", "show"]:
+                rows = [f"{u}:802-11-wireless:{v[2]}:{'yes' if v[3] else 'no'}" for u, v in self.db.items()]
+                return 0, "\n".join(rows + ["99999999-9999-4999-8999-999999999999:802-3-ethernet:-999:no"])
+            if args[:3] == ["-t", "-g", "802-11-wireless.ssid,802-11-wireless.mode"]:
+                v = self.db.get(args[-1])
+                return (0, f"{esc(v[0])}\n{v[1]}") if v else (10, "no such connection")
+            if args[:2] == ["con", "modify"]:
+                self.db[args[3]][2] = int(args[5]); return 0, ""
+            if args[:2] == ["con", "delete"]:
+                self.db.pop(args[3]); return 0, ""
+            if "up" in args:
+                if self.up_rc == 0:
+                    for v in self.db.values():
+                        v[3] = False
+                    self.db[args[-1]][3] = True
+                return self.up_rc, ""
+            if "list" in args:
+                return 0, self.visible
+            return 0, ""
+        b._nm = fake_nm
+
+    def tearDown(self):
+        b = self.b
+        b.emit, b._nm, b.net_current, b.hello, b.shutil.which, b.NET_ON = self.saved_attrs
+
+    def run_cmd(self, cmd):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.b.net_command(cmd)
+            for _ in range(300):
+                if not self.b.NET["busy"]:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(self.b.NET["busy"], "")
+        return err.getvalue()
+
+    def test_saved_list_most_preferred_first_without_the_pis_own_hotspot(self):
+        self.db[CAFE][2] = 90
+        rows = self.b.net_saved()
+        self.assertEqual([r["s"] for r in rows], ["Cafe: Guest", "Example Home", "Pat's Phone"])
+        self.assertEqual([r["backup"] for r in rows], [False, False, True])
+        self.assertTrue(rows[2]["on"])
+        self.assertNotIn(AP, [r["id"] for r in rows])
+
+    def test_status_carries_the_saved_list(self):
+        self.run_cmd({"c": "net", "v": "status"})
+        self.assertEqual(len(self.sent[-1]["saved"]), 3)
+
+    def test_order_sets_priorities_and_backups(self):
+        self.run_cmd({"c": "net", "v": "order", "ids": [CAFE, HOME], "backup": [HOT]})
+        self.assertTrue(self.sent[-1]["ok"])
+        self.assertEqual((self.db[CAFE][2], self.db[HOME][2], self.db[HOT][2]), (100, 90, -10))
+        self.run_cmd({"c": "net", "v": "order", "ids": [HOT], "backup": [CAFE, HOME]})
+        self.assertEqual((self.db[HOT][2], self.db[CAFE][2], self.db[HOME][2]), (100, -10, -20))
+        self.assertEqual([r["s"] for r in self.sent[-1]["saved"]], ["Pat's Phone", "Cafe: Guest", "Example Home"])
+
+    def test_order_refuses_unknown_or_repeated_ids(self):
+        for bad in ({"ids": [HOME, HOME]}, {"ids": ["55555555-5555-4555-8555-555555555555"]}, {"ids": [AP]},
+                    {"ids": "not a list"}, {"ids": [HOME], "backup": [3]}):
+            self.calls.clear()
+            self.run_cmd({"c": "net", "v": "order", **bad})
+            self.assertFalse(self.sent[-1]["ok"], bad)
+            self.assertFalse(any(c[:2] == ["con", "modify"] for c in self.calls), bad)
+
+    def test_forget(self):
+        self.run_cmd({"c": "net", "v": "forget", "id": CAFE})
+        self.assertTrue(self.sent[-1]["ok"])
+        self.assertNotIn(CAFE, self.db)
+        self.assertNotIn(CAFE, [r["id"] for r in self.sent[-1]["saved"]])
+
+    def test_forgetting_the_network_in_use_says_so(self):
+        self.run_cmd({"c": "net", "v": "forget", "id": HOT})
+        self.assertIn("Bluetooth still works", self.sent[-1]["msg"])
+
+    def test_forget_refuses_what_isnt_saved(self):
+        for bad in ("55555555-5555-4555-8555-555555555555", AP, "--help", None, 7):
+            self.calls.clear()
+            self.run_cmd({"c": "net", "v": "forget", "id": bad})
+            self.assertFalse(self.sent[-1]["ok"])
+            self.assertFalse(any(c[:2] == ["con", "delete"] for c in self.calls))
+
+    def test_joining_a_backup_and_a_preferred_network(self):
+        b = self.b
+        self.db[HOME][2] = 100
+        self.db[HOT][3] = False
+        self.db[CAFE][3] = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            note = b.net_place_new("Cafe: Guest", backup=False)
+        self.assertEqual((note, self.db[CAFE][2]), ("", 110))          # the one just chosen goes to the top
+        note = b.net_place_new("Cafe: Guest", backup=True)
+        self.assertIn("backup", note)
+        self.assertEqual(self.db[CAFE][2], -20)                        # below the backup already there
+
+    def test_moves_off_the_backup_when_home_is_back(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            moved = self.b.net_watch_step(1000.0)
+        self.assertEqual(moved, "Example Home")
+        self.assertTrue(self.db[HOME][3])
+        self.assertIn("Back on Example Home", self.sent[-1]["msg"])
+        self.assertNotIn("Example Home", err.getvalue())                # network names stay out of the journal
+
+    def test_stays_on_the_backup_when_home_is_weak_or_absent(self):
+        self.visible = "*:Pat's Phone:70:WPA2\n :Example Home:20:WPA2"
+        self.assertIsNone(self.b.net_watch_step(1000.0))
+        self.visible = "*:Pat's Phone:70:WPA2"
+        self.assertIsNone(self.b.net_watch_step(1060.0))
+        self.assertTrue(self.db[HOT][3])
+
+    def test_a_failed_move_cools_down(self):
+        self.up_rc = 4
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(self.b.net_watch_step(1000.0))
+        ups = sum("up" in c for c in self.calls)
+        self.assertIsNone(self.b.net_watch_step(1060.0))
+        self.assertEqual(sum("up" in c for c in self.calls), ups)       # not retried inside ten minutes
+
+    def test_does_nothing_on_a_preferred_network(self):
+        self.db[HOT][3], self.db[HOME][3] = False, True
+        self.assertIsNone(self.b.net_watch_step(1000.0))
+        self.assertFalse(any("list" in c for c in self.calls))
 
 
 class RxLinesTest(unittest.TestCase):

@@ -762,8 +762,12 @@ def admin_address() -> str:
 # one: {"c":"net","v":"status"|"scan"|"join"}. The Pi answers with {"t":"net"} lines. NetworkManager (nmcli)
 # does the work, the same way the admin page's Wi-Fi tab does.
 #
-# What this does not do: forget networks or rename the Pi (admin page), and it never logs, stores or sends
-# back the password. Anyone holding the Bluetooth link can use it, as with every other command here, so
+# Saved networks too: {"v":"forget","id"} drops one, {"v":"order","ids":[…],"backup":[…]} sets which the Pi
+# prefers (ids first = most wanted) and which are only a backup, like a phone's hotspot in the car. A backup is
+# a NetworkManager priority below zero, so the choice lives in NetworkManager and survives updates; net_watch
+# moves the Pi off a backup as soon as a preferred network is back in range (NetworkManager alone stays put).
+#
+# What this does not do: rename the Pi (the admin page does), and it never logs, stores or sends back the password. Anyone holding the Bluetooth link can use it, as with every other command here, so
 # WAVELENS_WIFI_SETUP=0 in /etc/default/wavelens-bridge turns it off for a Pi that is already set up.
 NET_ON = os.environ.get("WAVELENS_WIFI_SETUP", "1").strip().lower() not in ("0", "no", "off", "false")
 # Updates and the area from the app (the Companion screen's Check / Install / Roll back buttons and its Area
@@ -887,9 +891,153 @@ def net_explain(rc: int, text: str, ssid: str, psk: str) -> str:
     return f"Couldn't join {ssid}: {last[:160]}"
 
 
+NET_MAIN_TOP = 100      # priorities given by an order: 100, 90, 80 … (at least 1) for preferred networks …
+NET_BACKUP_TOP = -10    # … and -10, -20 … for backups. Below zero is what makes a network a backup.
+NET_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _nm_unescape(line: str) -> str:
+    """One value from `nmcli -t -g`: drop the backslash before an escaped ':' or '\\' (a bare ':' is kept)."""
+    out, i = [], 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line) and line[i + 1] in ":\\":
+            out.append(line[i + 1]); i += 2
+        else:
+            out.append(line[i]); i += 1
+    return "".join(out)
+
+
+def net_saved() -> "list[dict]":
+    """The Wi-Fi networks this computer remembers, most preferred first: [{"id","s","pri","on","backup"}].
+    A hotspot the Pi hosts itself (mode ap) is not a network it joins, so it is left out."""
+    rc, text = _nm(["-t", "-f", "UUID,TYPE,AUTOCONNECT-PRIORITY,ACTIVE", "con", "show"], timeout=10)
+    if rc != 0:
+        return []
+    rows = []
+    for line in text.splitlines():
+        f = _nm_fields(line)
+        if len(f) < 4 or f[1] != "802-11-wireless" or not NET_UUID.match(f[0]):
+            continue
+        rc2, detail = _nm(["-t", "-g", "802-11-wireless.ssid,802-11-wireless.mode", "con", "show", "uuid", f[0]], timeout=10)
+        vals = detail.splitlines() if rc2 == 0 else []
+        ssid = _nm_unescape(vals[0]) if vals else ""
+        mode = vals[1].strip() if len(vals) > 1 else ""
+        if not ssid or mode == "ap":
+            continue
+        try:
+            pri = int(f[2])
+        except ValueError:
+            pri = 0
+        rows.append({"id": f[0], "s": ssid, "pri": pri, "on": f[3].strip() == "yes", "backup": pri < 0})
+    rows.sort(key=lambda r: (-r["pri"], r["s"].lower()))
+    return rows
+
+
+def net_set_priority(uuid: str, pri: int) -> bool:
+    rc, _ = _nm(["con", "modify", "uuid", uuid, "connection.autoconnect-priority", str(int(pri)),
+                 "connection.autoconnect", "yes"], timeout=15)
+    return rc == 0
+
+
+def net_order(main_ids, backup_ids) -> str:
+    """Give the saved networks the order the phone asked for. "" when done, else why not."""
+    if not isinstance(main_ids, list) or not isinstance(backup_ids, list):
+        return "That order isn't a list of networks."
+    known = {r["id"]: r for r in net_saved()}
+    ids = [i for i in main_ids + backup_ids if isinstance(i, str)]
+    if len(ids) != len(main_ids) + len(backup_ids) or len(set(ids)) != len(ids):
+        return "That order names a network twice."
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        return "A network in that order isn't saved on the Scanner any more; look again."
+    failed = 0
+    for n, uuid in enumerate(main_ids):
+        failed += not net_set_priority(uuid, max(1, NET_MAIN_TOP - 10 * n))
+    for n, uuid in enumerate(backup_ids):
+        failed += not net_set_priority(uuid, NET_BACKUP_TOP - 10 * n)
+    print(f"bridge: wifi: the phone set the network order ({len(main_ids)} preferred, {len(backup_ids)} backup)", file=sys.stderr)
+    if failed:
+        return f"{failed} network{'s' if failed != 1 else ''} couldn't be changed; try again."
+    return ""
+
+
+def net_forget(uuid) -> "tuple[bool, str]":
+    known = {r["id"]: r for r in net_saved()}
+    if not isinstance(uuid, str) or uuid not in known:
+        return False, "That network isn't saved on the Scanner any more."
+    row = known[uuid]
+    rc, text = _nm(["con", "delete", "uuid", uuid], timeout=20)
+    if rc != 0:
+        return False, f"Couldn't forget {row['s']}: " + ((text.splitlines() or ["no reason given"])[-1][:120])
+    print(f"bridge: wifi: the phone forgot a saved network{' (the one in use)' if row['on'] else ''}", file=sys.stderr)
+    if row["on"]:
+        return True, (f"Forgot {row['s']}. The Scanner has left it and joins another saved network in range, if there is one. "
+                      "Bluetooth still works.")
+    return True, f"Forgot {row['s']}."
+
+
+def net_visible(rescan: bool) -> "dict[str, int]":
+    """SSID -> best signal (0-100) of the networks in range now."""
+    rc, text = _nm(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes" if rescan else "no"], timeout=30)
+    return {r["s"]: r["sig"] for r in net_parse_scan(text)} if rc == 0 else {}
+
+
+NET_WATCH = {"cool": {}, "ticks": 0}
+NET_WATCH_S = 60.0          # how often a Pi on a backup looks for a preferred network
+NET_WATCH_MIN_SIG = 35      # … and how strong that network must be before it moves (no flapping at the edge)
+NET_WATCH_COOL_S = 600.0    # a move that failed is not tried again for ten minutes
+
+
+def net_watch_step(now: float) -> "str | None":
+    """One look: on a backup and a preferred saved network is in range? Move to it. Returns its name if moved."""
+    if NET["busy"]:
+        return None
+    saved = net_saved()
+    cur = next((r for r in saved if r["on"]), None)
+    if cur is None or not cur["backup"]:
+        return None                                    # on a preferred network (or none: NetworkManager handles that)
+    NET_WATCH["ticks"] += 1
+    seen = net_visible(rescan=NET_WATCH["ticks"] % 3 == 1)   # a fresh scan every third look, else the cached list
+    for r in saved:
+        if r["backup"] or r["pri"] < cur["pri"]:
+            continue
+        if seen.get(r["s"], 0) < NET_WATCH_MIN_SIG or NET_WATCH["cool"].get(r["id"], 0) > now:
+            continue
+        with NET["lock"]:
+            if NET["busy"]:
+                return None
+            NET["busy"] = "watch"
+        try:
+            rc, _ = _nm(["--wait", "45", "con", "up", "uuid", r["id"]], timeout=60)
+        finally:
+            with NET["lock"]:
+                NET["busy"] = ""
+        _ADMIN["at"] = 0.0
+        if rc == 0:
+            print(f"bridge: wifi: left the backup network for a preferred one now in range", file=sys.stderr)
+            net_report(msg=f"Back on {r['s']} (left the backup {cur['s']}).", ok=True)
+            hello()
+            return r["s"]
+        NET_WATCH["cool"][r["id"]] = now + NET_WATCH_COOL_S
+        print(f"bridge: wifi: a preferred network is in range but joining it failed; staying on the backup", file=sys.stderr)
+    return None
+
+
+def net_watch() -> None:
+    """While on a backup network (a phone hotspot, say), move back to a preferred one when it is in range."""
+    while True:
+        time.sleep(NET_WATCH_S)
+        try:
+            net_watch_step(time.time())
+        except Exception as e:                           # noqa: BLE001  never take the bridge down
+            print(f"bridge: wifi watch: {type(e).__name__}: {e}", file=sys.stderr)
+
+
 def net_report(scan: bool = False, msg: str = "", ok: "bool | None" = None) -> None:
-    """Send the phone a {"t":"net"} line: what the Pi is on now, and (scan) the networks it can see."""
+    """Send the phone a {"t":"net"} line: what the Pi is on now, the networks it remembers, and (scan) the ones
+    it can see."""
     doc = dict(net_current())
+    doc["saved"] = net_saved()
     if scan:
         _nm(["radio", "wifi", "on"], timeout=10)          # a fresh image can come up with the radio soft-blocked
         rc, text = _nm(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"], timeout=30)
@@ -906,7 +1054,7 @@ def net_report(scan: bool = False, msg: str = "", ok: "bool | None" = None) -> N
     emit({"t": "net", **doc})
 
 
-def net_join(ssid: str, psk: str, hidden: bool = False) -> None:
+def net_join(ssid: str, psk: str, hidden: bool = False, backup: bool = False) -> None:
     why = net_check(ssid, psk)
     if why:
         net_report(msg=why[0].upper() + why[1:] + ".", ok=False)
@@ -931,12 +1079,30 @@ def net_join(ssid: str, psk: str, hidden: bool = False) -> None:
                 break
             time.sleep(1)
         print(f"bridge: wifi: joined {ssid!r}" + (f", address {cur.get('ip')}" if cur.get("ip") else ""), file=sys.stderr)
-        net_report(msg=f"Joined {ssid}.", ok=True)
+        note = net_place_new(ssid, backup)
+        net_report(msg=f"Joined {ssid}." + note, ok=True)
         hello()
     else:
         msg = net_explain(rc, text, ssid, psk)
         print(f"bridge: wifi: join {ssid!r} failed (nmcli {rc})", file=sys.stderr)
         net_report(msg=msg, ok=False)
+
+
+def net_place_new(ssid: str, backup: bool) -> str:
+    """After a join: a backup goes below every other backup; any other network becomes the most preferred
+    (the owner just chose it). Returns a note for the phone ("" for the plain case)."""
+    saved = net_saved()
+    mine = next((r for r in saved if r["on"] and r["s"] == ssid), None) or next((r for r in saved if r["s"] == ssid), None)
+    if mine is None:
+        return ""
+    if backup:
+        low = min([r["pri"] for r in saved if r["backup"] and r["id"] != mine["id"]] + [0])
+        net_set_priority(mine["id"], min(NET_BACKUP_TOP, low - 10))
+        return " It's saved as a backup: the Scanner uses it only when no preferred network is in range."
+    top = max([r["pri"] for r in saved if not r["backup"] and r["id"] != mine["id"]] + [0])
+    if mine["pri"] <= top or mine["backup"]:
+        net_set_priority(mine["id"], min(999, max(top + 10, NET_MAIN_TOP)))
+    return ""
 
 
 def net_command(cmd: dict) -> None:
@@ -950,7 +1116,7 @@ def net_command(cmd: dict) -> None:
         emit({"t": "net", "ssid": "", "ip": "", "ok": False,
               "msg": "This computer doesn't use NetworkManager, so its Wi-Fi can't be set from the app."})
         return
-    if v not in ("status", "scan", "join"):
+    if v not in ("status", "scan", "join", "forget", "order"):
         emit({"t": "net", "ok": False, "msg": f"Unknown Wi-Fi request: {v[:20]}"})
         return
     with NET["lock"]:
@@ -963,7 +1129,18 @@ def net_command(cmd: dict) -> None:
         try:
             if v == "join":
                 emit({"t": "net", "busy": "join", "msg": f"Joining {str(cmd.get('ssid') or '')[:32]}… this takes up to a minute."})
-                net_join(cmd.get("ssid") or "", cmd.get("psk") or "", bool(cmd.get("hidden")))
+                net_join(cmd.get("ssid") or "", cmd.get("psk") or "", bool(cmd.get("hidden")), bool(cmd.get("backup")))
+            elif v == "forget":
+                done, msg = net_forget(cmd.get("id"))
+                if done:
+                    _ADMIN["at"] = 0.0
+                    time.sleep(1)                        # let NetworkManager drop it before we report what's left
+                net_report(msg=msg, ok=done)
+                if done:
+                    hello()
+            elif v == "order":
+                why = net_order(cmd.get("ids") or [], cmd.get("backup") or [])
+                net_report(msg=why or "Saved the order.", ok=not why)
             else:
                 net_report(scan=(v == "scan"))
         except Exception as e:                           # noqa: BLE001  a Wi-Fi helper must never take the bridge down
@@ -7308,6 +7485,8 @@ def main() -> None:
     CAPS.append("update")            # kept with WAVELENS_APP_CONTROL=0 too: older apps read its absence as "too old"
     if net_available():
         CAPS.append("net")           # the phone may set this computer's Wi-Fi over the link
+        CAPS.append("netsaved")      # … and list, forget and order its saved networks, with backups ({"c":"net","v":"order"})
+        threading.Thread(target=net_watch, name="net-watch", daemon=True).start()
     if can_rename():
         CAPS.append("rename")                  # the app shows its Rename button
     globals()["PORTAPACK_TTY"] = a.portapack_port
