@@ -92,3 +92,9 @@ WAVELENS_AUTO_UPDATE=0
 # op25 (the APCO25 decoder), or dsd-fme. The APCO25 decoder copes much better with simulcast (most county systems); if it cannot start, the
 # bridge uses dsd-fme for that listen. DMR, NXDN, EDACS and conventional digital always use dsd-fme.
 WAVELENS_TRUNK_DECODER=auto
+
+# A radio stuck on USB (on the bus but refusing to enumerate) comes back only when its power is cut. With a
+# powered hub the bridge power-cycles the ports; on bare Pi ports it can't, so after two minutes stuck it reboots
+# the Pi (never in the first ten minutes after a boot, at most once every six hours). 0 turns the reboot off;
+# then the phone says to unplug the radio and plug it back in.
+WAVELENS_USB_REBOOT=1

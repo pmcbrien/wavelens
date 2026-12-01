@@ -5,7 +5,11 @@ two dongles a returning one is never handed to rtl_433. Made-up serials; no radi
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import shutil
+import tempfile
+import time
 import sys
 import unittest
 from unittest import mock
@@ -75,49 +79,133 @@ Current status for hub 1 [1d6b:0002 xHCI Host Controller, USB 2.00, 2 ports, ppp
 UNPLUGGED = HUNG.replace("0503 power highspeed enable connect []", "0100 power")
 
 
+# What a Pi 5 kernel logged with a radio on port 3-2 that would not enumerate (1 Dec 2026).
+KLOG_HUNG = """usb 3-2: new high-speed USB device number 113 using xhci-hcd
+xhci-hcd xhci-hcd.1: Timeout while waiting for setup device command
+usb 3-2: device not accepting address 113, error -62
+usb 3-2: device descriptor read/64, error -110
+usb 3-2: device descriptor read/64, error -110
+usb usb3-port2: attempt power cycle
+usb usb3-port2: Cannot enable. Maybe the USB cable is bad?
+"""
+# A dongle pulled out on purpose: one disconnect, nothing failing.
+KLOG_UNPLUGGED = "usb 3-2: USB disconnect, device number 2\n"
+GONE = {"00000002"}
+
+
 class UsbRescue(unittest.TestCase):
     def setUp(self):
         b = self.b = load_bridge()
         b.emit = lambda *a, **k: None
+        b.op25_unbench = lambda *a, **k: None
         for target, name, fake in ((b.time, "sleep", lambda s: None), (b.shutil, "which", lambda name: "/usr/sbin/" + name)):
             p = mock.patch.object(target, name, fake)   # shared modules: undo after each test
             p.start(); self.addCleanup(p.stop)
-        b.USB_RESCUE.update({"seen_at": 0.0, "tries": [], "gave_up": False})
+        b.USB_RESCUE.update({"seen_at": 0.0, "stuck_since": 0.0, "tries": [], "gave_up": False,
+                             "rebooting": False, "held": "", "radios": set()})
         self.cmds = []
+        self.reboots = []
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.stamp = os.path.join(self.tmp, "usb-reboot.json")
+        real = b.usb_reboot
+        b.usb_reboot = lambda now, failing, **k: real(now, failing, uptime=k.get("uptime", 3600.0), stamp=self.stamp,
+                                                      reboot=lambda: self.reboots.append(now))
 
     def run_(self, cmd):
         self.cmds.append(cmd)
         return ""
 
+    def rescue(self, t, status=HUNG, klog=KLOG_HUNG, switchable=True, missing=GONE):
+        return self.b.usb_rescue(t, status, self.run_, klog=klog, switchable=switchable, missing=missing)
+
     def test_hung_port_found_unplugged_ignored(self):
         self.assertEqual(self.b.usb_stuck_hubs(HUNG), ["1"])
         self.assertEqual(self.b.usb_stuck_hubs(UNPLUGGED), [])
+        self.assertEqual(self.b.usb_enum_failing(KLOG_HUNG), ["3-2"])
+        self.assertEqual(self.b.usb_enum_failing(KLOG_UNPLUGGED), [])
 
     def test_cycles_after_ten_seconds_then_rate_limits(self):
-        b = self.b
-        self.assertFalse(b.usb_rescue(1000.0, HUNG, self.run_))          # first sight: wait
-        self.assertFalse(b.usb_rescue(1005.0, HUNG, self.run_))          # not 10 s yet
-        self.assertTrue(b.usb_rescue(1011.0, HUNG, self.run_))           # power-cycle every hub
+        self.assertFalse(self.rescue(1000.0))          # first sight: wait
+        self.assertFalse(self.rescue(1005.0))          # not 10 s yet
+        self.assertTrue(self.rescue(1011.0))           # power-cycle every hub
         self.assertEqual(self.cmds, ["uhubctl -l 3 -a off", "uhubctl -l 1 -a off", "uhubctl -l 3 -a on", "uhubctl -l 1 -a on"])
-        b.usb_rescue(1020.0, HUNG, self.run_)
-        self.assertFalse(b.usb_rescue(1040.0, HUNG, self.run_))          # within the two-minute gap
-        self.assertTrue(b.usb_rescue(1200.0, HUNG, self.run_))
+        self.rescue(1020.0)
+        self.assertFalse(self.rescue(1040.0))          # within the two-minute gap
+        self.assertTrue(self.rescue(1200.0))
+        self.assertEqual(self.reboots, [])
 
-    def test_gives_up_after_three_an_hour(self):
-        b = self.b
+    def test_gives_up_on_power_cycles_then_reboots(self):
         t = 1000.0
         for _ in range(3):
-            b.usb_rescue(t, HUNG, self.run_); t += 11
-            self.assertTrue(b.usb_rescue(t, HUNG, self.run_)); t += 200
-        b.usb_rescue(t, HUNG, self.run_); t += 11
-        self.assertFalse(b.usb_rescue(t, HUNG, self.run_))
-        self.assertTrue(b.USB_RESCUE["gave_up"])
+            self.rescue(t); t += 11
+            self.assertTrue(self.rescue(t)); t += 200
+        self.rescue(t); t += 11
+        self.assertTrue(self.rescue(t))                # three cycles didn't free it: reboot
+        self.assertTrue(self.b.USB_RESCUE["gave_up"])
+        self.assertEqual(len(self.reboots), 1)
 
-    def test_unplugged_radio_never_cycles(self):
-        b = self.b
+    def test_unplugged_radio_never_acts(self):
         for t in (1000.0, 1020.0, 1400.0):
-            self.assertFalse(b.usb_rescue(t, UNPLUGGED, self.run_))
+            self.assertFalse(self.rescue(t, UNPLUGGED, KLOG_UNPLUGGED))
         self.assertEqual(self.cmds, [])
+        self.assertEqual(self.reboots, [])
+
+    def test_no_radio_missing_never_acts(self):
+        """Some other USB device failing to enumerate is not a radio problem."""
+        for t in (1000.0, 1200.0, 1400.0):
+            self.assertFalse(self.rescue(t, missing=set()))
+        self.assertEqual(self.reboots, [])
+
+    def test_bare_pi5_never_calls_uhubctl_and_reboots_after_two_minutes(self):
+        for t in (1000.0, 1011.0, 1060.0, 1110.0):
+            self.assertFalse(self.rescue(t, switchable=False))
+        self.assertTrue(self.rescue(1121.0, switchable=False))
+        self.assertEqual(self.cmds, [])                # no uhubctl on root hubs
+        self.assertEqual(self.reboots, [1121.0])
+        self.assertFalse(self.rescue(1200.0, switchable=False))   # only once
+
+    def test_recovery_resets_the_clock(self):
+        self.rescue(1000.0, switchable=False)
+        self.rescue(1100.0, switchable=False, klog="")            # came back
+        self.assertFalse(self.rescue(1150.0, switchable=False))
+        self.assertFalse(self.rescue(1230.0, switchable=False))   # only 80 s stuck this time
+        self.assertEqual(self.reboots, [])
+
+    def test_reboot_at_most_once_in_six_hours(self):
+        with open(self.stamp, "w") as f:
+            json.dump({"at": time.time() - 3600}, f)
+        self.rescue(1000.0, switchable=False)
+        self.assertFalse(self.rescue(1200.0, switchable=False))
+        self.assertEqual(self.reboots, [])
+        self.assertIn("six hours", self.b.USB_RESCUE["held"])
+
+    def test_reboot_needs_ten_minutes_of_uptime(self):
+        b = self.b
+        self.assertFalse(b.usb_reboot(1000.0, ["3-2"], uptime=120.0))
+        self.assertEqual(self.reboots, [])
+
+    def test_reboot_can_be_turned_off(self):
+        with mock.patch.dict(os.environ, {"WAVELENS_USB_REBOOT": "0"}):
+            self.rescue(1000.0, switchable=False)
+            self.assertFalse(self.rescue(1200.0, switchable=False))
+        self.assertEqual(self.reboots, [])
+
+    def test_helper_that_hangs_does_not_block(self):
+        t0 = time.monotonic()
+        self.assertEqual(self.b.usb_helper("sleep 30", timeout=0.5), "")
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(self.b.usb_helper("echo hi").strip(), "hi")
+
+    def test_switchable_hub_detection(self):
+        root = os.path.join(self.tmp, "devices")
+        for name, cls in (("usb3", "09"), ("3-2", "00"), ("3-0:1.0", "09")):
+            os.makedirs(os.path.join(root, name))
+            open(os.path.join(root, name, "bDeviceClass"), "w").write(cls + "\n")
+        self.assertFalse(self.b.usb_switchable_hub(root))      # bare Pi 5: root hubs only
+        os.makedirs(os.path.join(root, "1-1"))
+        open(os.path.join(root, "1-1", "bDeviceClass"), "w").write("09\n")
+        self.assertTrue(self.b.usb_switchable_hub(root))       # an external hub
 
 
 if __name__ == "__main__":

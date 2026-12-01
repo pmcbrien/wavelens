@@ -6425,10 +6425,44 @@ RTL433_CHILD = {"p": None}       # the rtl_433 the auto plan runs, so a region c
 AUTO = {"on": False, "known": set(), "hackrf": False, "args": None, "listen_home": None}
 
 
-USB_RESCUE = {"seen_at": 0.0, "tries": [], "gave_up": False}
+USB_RESCUE = {"seen_at": 0.0, "stuck_since": 0.0, "tries": [], "gave_up": False, "rebooting": False, "held": "",
+              "radios": set()}     # every RTL-SDR serial seen on the bus since the bridge started
 USB_RESCUE_AFTER_S = 10.0          # a port with something on it that won't enumerate, this long, is a hung radio
 USB_RESCUE_GAP_S = 120.0           # at most one power cycle every two minutes ...
-USB_RESCUE_PER_HOUR = 3            # ... and three an hour; then say so and leave it to a replug
+USB_RESCUE_PER_HOUR = 3            # ... and three an hour; then fall back to a reboot (below)
+USB_HELPER_TIMEOUT_S = 6.0         # under the unit's TimeoutStopSec=8, so a stop never waits on a helper
+USB_REBOOT_AFTER_S = 120.0         # a radio stuck this long with no way to power-cycle it: reboot the Pi ...
+USB_REBOOT_MIN_UPTIME_S = 600.0    # ... never in the first ten minutes after a boot (no boot loops) ...
+USB_REBOOT_GAP_S = 6 * 3600.0      # ... and at most once every six hours; after that it waits for a replug
+USB_REBOOT_STAMP = "/var/lib/wavelens/usb-reboot.json"
+# What the kernel says while a port has a radio on it that will not enumerate (Pi 5, 1 Dec 2026):
+# "usb 3-2: device not accepting address 113, error -62", "usb 3-2: device descriptor read/64, error -110",
+# "usb usb3-port2: Cannot enable. Maybe the USB cable is bad?", "usb usb3-port2: unable to enumerate USB device".
+# An unplugged port logs none of these.
+USB_ENUM_FAIL = re.compile(
+    r"usb (\d+-[\d.]+): (?:device not accepting address|device descriptor read)"
+    r"|usb usb(\d+)-port([\d.]+): (?:Cannot enable|unable to enumerate|attempt power cycle)")
+
+
+def usb_helper(cmd: str, timeout: float = USB_HELPER_TIMEOUT_S) -> str:
+    """Run a USB helper (uhubctl, journalctl) without ever blocking the bridge on it. subprocess.run's
+    timeout kills the child and then waits for it, and a child stuck in the kernel on a dead USB port
+    (state D) cannot die, so that wait never ends; here a child that overruns is killed and left behind."""
+    try:
+        p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             start_new_session=True)
+    except OSError:
+        return ""
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, 9)
+        except OSError:
+            pass
+        print(f"bridge: usb: '{cmd.split()[0]}' did not answer in {timeout:.0f} s; carrying on without it", file=sys.stderr)
+        return ""
 
 
 def usb_stuck_hubs(status: str) -> "list[str]":
@@ -6449,43 +6483,141 @@ def usb_all_hubs(status: str) -> "list[str]":
     return re.findall(r"Current status for hub (\S+)", status)
 
 
-def usb_rescue(now: float, status: "str | None" = None, run=None) -> bool:
-    """A hung RTL-SDR drops off the bus and stays connected-but-dead until its power is cut. Cut power to
-    every USB port for five seconds (on a Pi 5 a single port can't be switched on its own, so the other
-    radio blinks too) and let hotplug put the roles back. Rate-limited; returns True when it cycled."""
-    run = run or (lambda cmd: subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30).stdout)
-    if USB_RESCUE["gave_up"] or not shutil.which("uhubctl"):
+def usb_enum_failing(klog: str, min_lines: int = 3) -> "list[str]":
+    """Ports ("3-2") the kernel failed to enumerate at least min_lines times in this stretch of its log."""
+    counts: "dict[str, int]" = {}
+    for line in klog.splitlines():
+        m = USB_ENUM_FAIL.search(line)
+        if m:
+            port = m.group(1) or f"{m.group(2)}-{m.group(3)}"
+            counts[port] = counts.get(port, 0) + 1
+    return sorted(p for p, n in counts.items() if n >= min_lines)
+
+
+def usb_switchable_hub(root: str = "/sys/bus/usb/devices") -> bool:
+    """Is there an external USB hub (bDeviceClass 09, not a root hub "usbN")? Only those can have a port's
+    power switched. On a bare Pi 5 there is none, and uhubctl on its root hubs hangs (1 Dec 2026), so
+    without one the power cycle is never tried."""
+    for path in glob.glob(os.path.join(root, "*", "bDeviceClass")):
+        name = os.path.basename(os.path.dirname(path))
+        if name.startswith("usb") or ":" in name:
+            continue
+        try:
+            with open(path) as f:
+                if f.read().strip() == "09":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | None" = None,
+               switchable: "bool | None" = None, missing: "set[str] | None" = None) -> bool:
+    """A hung RTL-SDR drops off the bus and stays connected-but-dead until its power is cut. With a hub
+    that can switch power, cut every port for five seconds (on a Pi 5 a single port can't be switched on
+    its own, so the other radio blinks too) and let hotplug put the roles back, rate-limited. Without one,
+    or when power cycles didn't free it, reboot the Pi as the last resort (usb_reboot). Returns True when
+    it acted. Only counts while a radio this bridge knew is missing and the kernel keeps failing a port."""
+    run = run or usb_helper
+    if missing is None:
+        present = set(usb_rtl_serials())
+        USB_RESCUE["radios"] |= present
+        missing = USB_RESCUE["radios"] - present
+    if USB_RESCUE["rebooting"]:
         return False
-    status = run("uhubctl") if status is None else status
-    stuck = usb_stuck_hubs(status or "")
-    if not stuck:
-        USB_RESCUE["seen_at"] = 0.0
+    failing = usb_enum_failing(run("journalctl -k --since -60s -o cat --no-pager") if klog is None else klog) if missing else []
+    if not failing:
+        USB_RESCUE["seen_at"] = USB_RESCUE["stuck_since"] = 0.0
+        USB_RESCUE["held"] = ""
         return False
+    if not USB_RESCUE["stuck_since"]:
+        USB_RESCUE["stuck_since"] = now or 1e-9
+        print(f"bridge: usb: radio {', '.join(sorted(missing))} missing and USB port {', '.join(failing)} "
+              "won't enumerate", file=sys.stderr)
     if not USB_RESCUE["seen_at"]:
         USB_RESCUE["seen_at"] = now or 1e-9
         return False
     if now - USB_RESCUE["seen_at"] < USB_RESCUE_AFTER_S:
         return False
-    tries = [t for t in USB_RESCUE["tries"] if now - t < 3600.0]
-    USB_RESCUE["tries"] = tries
-    if tries and now - tries[-1] < USB_RESCUE_GAP_S:
+    switchable = usb_switchable_hub() if switchable is None else switchable
+    if switchable and not USB_RESCUE["gave_up"] and shutil.which("uhubctl"):
+        tries = [t for t in USB_RESCUE["tries"] if now - t < 3600.0]
+        USB_RESCUE["tries"] = tries
+        if tries and now - tries[-1] < USB_RESCUE_GAP_S:
+            return False
+        if len(tries) >= USB_RESCUE_PER_HOUR:
+            USB_RESCUE["gave_up"] = True
+            print("bridge: usb: a radio is still hung after three power cycles this hour", file=sys.stderr)
+        else:
+            status = run("uhubctl") if status is None else status
+            hubs = usb_all_hubs(status or "")
+            if hubs:
+                stuck = usb_stuck_hubs(status) or hubs
+                print(f"bridge: usb: radio hung on hub {', '.join(stuck)}; power-cycling USB ({len(tries) + 1} of {USB_RESCUE_PER_HOUR} this hour)", file=sys.stderr)
+                emit({"t": "status", "msg": "A radio hung on USB: power-cycling the USB ports (about 10 s)", "band": state["band"], "mode": state["mode"]})
+                for h in hubs:
+                    run(f"uhubctl -l {shlex.quote(h)} -a off")
+                time.sleep(5)
+                for h in hubs:
+                    run(f"uhubctl -l {shlex.quote(h)} -a on")
+                USB_RESCUE["tries"].append(now)
+                USB_RESCUE["seen_at"] = 0.0
+                op25_unbench("USB power-cycled")
+                return True
+    if now - USB_RESCUE["stuck_since"] < USB_REBOOT_AFTER_S:
         return False
-    if len(tries) >= USB_RESCUE_PER_HOUR:
-        USB_RESCUE["gave_up"] = True
-        print("bridge: usb: a radio is still hung after three power cycles this hour; unplug it and plug it back in", file=sys.stderr)
-        emit({"t": "status", "msg": "A radio is stuck on USB and power cycles didn't free it: unplug it and plug it back in", "band": state["band"], "mode": state["mode"]})
+    return usb_reboot(now, failing)
+
+
+def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, stamp: "str | None" = None,
+               reboot=None) -> bool:
+    """Last resort for a radio stuck on USB: reboot the Pi, which always brings the port back. Off with
+    WAVELENS_USB_REBOOT=0; never in the first ten minutes after a boot; at most once every six hours (the
+    time is kept on disk, so it holds across the reboot). Otherwise say once that a replug is needed."""
+    stamp = stamp or USB_REBOOT_STAMP
+    reboot = reboot or (lambda: subprocess.Popen(["systemctl", "reboot"], start_new_session=True))
+
+    def hold(why: str, msg: str) -> bool:
+        if USB_RESCUE["held"] != why:
+            USB_RESCUE["held"] = why
+            print(f"bridge: usb: radio stuck on USB port {', '.join(failing)}; not rebooting: {why}", file=sys.stderr)
+            emit({"t": "status", "msg": msg, "band": state["band"], "mode": state["mode"]})
         return False
-    hubs = usb_all_hubs(status)
-    print(f"bridge: usb: radio hung on hub {', '.join(stuck)}; power-cycling USB ({len(tries) + 1} of {USB_RESCUE_PER_HOUR} this hour)", file=sys.stderr)
-    emit({"t": "status", "msg": "A radio hung on USB: power-cycling the USB ports (about 10 s)", "band": state["band"], "mode": state["mode"]})
-    for h in hubs:
-        run(f"uhubctl -l {shlex.quote(h)} -a off")
-    time.sleep(5)
-    for h in hubs:
-        run(f"uhubctl -l {shlex.quote(h)} -a on")
-    USB_RESCUE["tries"].append(now)
-    USB_RESCUE["seen_at"] = 0.0
-    op25_unbench("USB power-cycled")
+
+    replug = "A radio is stuck on USB: unplug it and plug it back in"
+    if os.environ.get("WAVELENS_USB_REBOOT", "1").strip() == "0":
+        return hold("WAVELENS_USB_REBOOT=0", replug)
+    if uptime is None:
+        try:
+            with open("/proc/uptime") as f:
+                uptime = float(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            uptime = 0.0
+    if uptime < USB_REBOOT_MIN_UPTIME_S:
+        return hold("the Pi booted less than ten minutes ago", replug)
+    try:
+        with open(stamp) as f:
+            last = float(json.load(f).get("at", 0))
+    except (OSError, ValueError, AttributeError):
+        last = 0.0
+    wall = time.time()
+    if last and 0 <= wall - last < USB_REBOOT_GAP_S:
+        return hold("already rebooted for this in the last six hours", replug + " (it was already rebooted for this today)")
+    try:
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w") as f:
+            json.dump({"at": wall, "ports": failing}, f)
+    except OSError as e:
+        return hold(f"can't record the reboot ({e})", replug)
+    USB_RESCUE["rebooting"] = True
+    print(f"bridge: usb: radio stuck on USB port {', '.join(failing)} for {now - USB_RESCUE['stuck_since']:.0f} s "
+          "and it can't be power-cycled; rebooting the Pi to get it back", file=sys.stderr)
+    emit({"t": "status", "msg": "A radio is stuck on USB: rebooting the Pi to get it back (about a minute)", "band": state["band"], "mode": state["mode"]})
+    try:
+        os.sync()
+    except OSError:
+        pass
+    reboot()
     return True
 
 
