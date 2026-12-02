@@ -302,10 +302,13 @@ class Unit:
             if not self.hosted and now - asked > HOST_EVERY_S:
                 self.send({"c": "host"}); asked = now
             try:
-                r, _, _ = select.select([self.fd], [], [], 1.0)
-                chunk = os.read(self.fd, 4096) if r else b""
-            except OSError as e:
-                self.hub.log(f"spotters: {self.label()}: port lost ({e.strerror}); will reopen")
+                fd = self.fd
+                if fd is None:                              # closed by another thread (unplug, flasher pause)
+                    raise OSError(0, "closed")
+                r, _, _ = select.select([fd], [], [], 1.0)
+                chunk = os.read(fd, 4096) if r else b""
+            except (OSError, ValueError) as e:              # ValueError: fd closed during select
+                self.hub.log(f"spotters: {self.label()}: port lost ({getattr(e, 'strerror', None) or e}); will reopen")
                 self.close(); time.sleep(2)
                 continue
             if r and not chunk:                             # readable but empty: unplugged

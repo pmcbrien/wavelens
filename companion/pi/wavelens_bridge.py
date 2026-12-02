@@ -6426,7 +6426,7 @@ AUTO = {"on": False, "known": set(), "hackrf": False, "args": None, "listen_home
 
 
 USB_RESCUE = {"seen_at": 0.0, "stuck_since": 0.0, "tries": [], "gave_up": False, "rebooting": False, "held": "",
-              "radios": set()}     # every RTL-SDR serial seen on the bus since the bridge started
+              "radios": None}      # RTL-SDR serials this Pi has had on its bus (kept on disk; see usb_known_radios)
 USB_RESCUE_AFTER_S = 10.0          # a port with something on it that won't enumerate, this long, is a hung radio
 USB_RESCUE_GAP_S = 120.0           # at most one power cycle every two minutes ...
 USB_RESCUE_PER_HOUR = 3            # ... and three an hour; then fall back to a reboot (below)
@@ -6435,6 +6435,8 @@ USB_REBOOT_AFTER_S = 120.0         # a radio stuck this long with no way to powe
 USB_REBOOT_MIN_UPTIME_S = 600.0    # ... never in the first ten minutes after a boot (no boot loops) ...
 USB_REBOOT_GAP_S = 6 * 3600.0      # ... and at most once every six hours; after that it waits for a replug
 USB_REBOOT_STAMP = "/var/lib/wavelens/usb-reboot.json"
+USB_RADIOS_FILE = "/var/lib/wavelens/usb-radios.json"   # serial -> last time seen on the bus
+USB_RADIOS_KEEP_S = 30 * 86400.0   # a radio not seen for a month is forgotten (it was taken out for good)
 # What the kernel says while a port has a radio on it that will not enumerate (Pi 5, 1 Dec 2026):
 # "usb 3-2: device not accepting address 113, error -62", "usb 3-2: device descriptor read/64, error -110",
 # "usb usb3-port2: Cannot enable. Maybe the USB cable is bad?", "usb usb3-port2: unable to enumerate USB device".
@@ -6511,6 +6513,38 @@ def usb_switchable_hub(root: str = "/sys/bus/usb/devices") -> bool:
     return False
 
 
+def usb_known_radios(present: "set[str]", path: "str | None" = None, wall: "float | None" = None) -> "set[str]":
+    """Every RTL-SDR this Pi has had on its bus in the last month, including ones seen before this bridge
+    started: a radio that hung while the bridge was being restarted or updated is still known to be
+    missing (1 Dec 2026: the sweep dongle hung at 15:26, the 18:34 update restarted the bridge, and the
+    new bridge never knew it was there). Kept in USB_RADIOS_FILE; written only when something changes."""
+    path = path or USB_RADIOS_FILE
+    wall = time.time() if wall is None else wall
+    if USB_RESCUE["radios"] is None:
+        try:
+            with open(path) as f:
+                seen = {str(k): float(v) for k, v in json.load(f).items()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            seen = {}
+        USB_RESCUE["radios"] = {k: v for k, v in seen.items() if wall - v < USB_RADIOS_KEEP_S}
+    seen = USB_RESCUE["radios"]
+    changed = False
+    for sn in present:
+        if sn not in seen or wall - seen[sn] > 3600.0:    # refresh at most hourly: no SD card churn
+            seen[sn] = wall
+            changed = True
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(seen, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return set(seen)
+
+
 def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | None" = None,
                switchable: "bool | None" = None, missing: "set[str] | None" = None) -> bool:
     """A hung RTL-SDR drops off the bus and stays connected-but-dead until its power is cut. With a hub
@@ -6521,8 +6555,7 @@ def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | N
     run = run or usb_helper
     if missing is None:
         present = set(usb_rtl_serials())
-        USB_RESCUE["radios"] |= present
-        missing = USB_RESCUE["radios"] - present
+        missing = usb_known_radios(present) - present
     if USB_RESCUE["rebooting"]:
         return False
     failing = usb_enum_failing(run("journalctl -k --since -60s -o cat --no-pager") if klog is None else klog) if missing else []

@@ -102,7 +102,7 @@ class UsbRescue(unittest.TestCase):
             p = mock.patch.object(target, name, fake)   # shared modules: undo after each test
             p.start(); self.addCleanup(p.stop)
         b.USB_RESCUE.update({"seen_at": 0.0, "stuck_since": 0.0, "tries": [], "gave_up": False,
-                             "rebooting": False, "held": "", "radios": set()})
+                             "rebooting": False, "held": "", "radios": None})
         self.cmds = []
         self.reboots = []
         self.tmp = tempfile.mkdtemp()
@@ -190,6 +190,16 @@ class UsbRescue(unittest.TestCase):
             self.rescue(1000.0, switchable=False)
             self.assertFalse(self.rescue(1200.0, switchable=False))
         self.assertEqual(self.reboots, [])
+
+    def test_known_radios_survive_a_bridge_restart(self):
+        """A radio that hung before the bridge (re)started is still known to be missing."""
+        b = self.b
+        path = os.path.join(self.tmp, "usb-radios.json")
+        self.assertEqual(b.usb_known_radios({"00000001", "00000002"}, path, wall=1000.0), {"00000001", "00000002"})
+        b.USB_RESCUE["radios"] = None                  # bridge restarted; sweep dongle already hung
+        self.assertEqual(b.usb_known_radios({"00000001"}, path, wall=2000.0) - {"00000001"}, {"00000002"})
+        b.USB_RESCUE["radios"] = None                  # a month later it was taken out for good: forgotten
+        self.assertEqual(b.usb_known_radios({"00000001"}, path, wall=1000.0 + 31 * 86400), {"00000001"})
 
     def test_helper_that_hangs_does_not_block(self):
         t0 = time.monotonic()
