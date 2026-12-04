@@ -770,10 +770,20 @@ def admin_address() -> str:
 # What this does not do: rename the Pi (the admin page does), and it never logs, stores or sends back the password. Anyone holding the Bluetooth link can use it, as with every other command here, so
 # WAVELENS_WIFI_SETUP=0 in /etc/default/wavelens-bridge turns it off for a Pi that is already set up.
 NET_ON = os.environ.get("WAVELENS_WIFI_SETUP", "1").strip().lower() not in ("0", "no", "off", "false")
+# Changing Wi-Fi from the app (scan, join, forget, reorder, and the list of saved networks) is allowed only while
+# setting a Scanner up: in the first NET_WINDOW_S after the bridge starts, or while the Pi isn't on any Wi-Fi.
+# After that a stranger in Bluetooth range can no longer move the Pi to their network or read its saved list.
+# WAVELENS_WIFI_SETUP=always keeps it open all the time (the old behaviour); the admin page is never limited.
+NET_ALWAYS = os.environ.get("WAVELENS_WIFI_SETUP", "1").strip().lower() == "always"
+NET_WINDOW_S = 15 * 60
 # Updates and the area from the app (the Companion screen's Check / Install / Roll back buttons and its Area
 # row). Like Wi-Fi set-up these come over the Bluetooth link from whoever is connected, so the admin page's
 # Settings tab can turn them off (WAVELENS_APP_CONTROL=0); the admin page's own Update and Area tabs keep working.
 APP_CONTROL = os.environ.get("WAVELENS_APP_CONTROL", "1").strip().lower() not in ("0", "no", "off", "false")
+# WAVELENS_BLE_ENCRYPT=1: commands must come over an encrypted (paired) link. Off by default until the phones'
+# pairing prompt is checked on every app: Android and iOS ask the user to pair on the first write.
+BLE_RX_FLAGS = (["encrypt-write", "encrypt-write-without-response"]
+                if os.environ.get("WAVELENS_BLE_ENCRYPT", "0").strip() == "1" else ["write", "write-without-response"])
 NET_MAX = 12            # networks listed to the phone, strongest first
 NET_JOIN_GAP_S = 8.0    # between join attempts: a wrong password is not a reason to hammer the access point
 NET = {"lock": threading.Lock(), "busy": "", "last_join": 0.0}
@@ -1037,7 +1047,10 @@ def net_report(scan: bool = False, msg: str = "", ok: "bool | None" = None) -> N
     """Send the phone a {"t":"net"} line: what the Pi is on now, the networks it remembers, and (scan) the ones
     it can see."""
     doc = dict(net_current())
-    doc["saved"] = net_saved()
+    if net_window_open(current=lambda: doc):              # the saved list is shown only while setting up
+        doc["saved"] = net_saved()
+    else:
+        doc["saved"], doc["locked"] = [], True
     if scan:
         _nm(["radio", "wifi", "on"], timeout=10)          # a fresh image can come up with the radio soft-blocked
         rc, text = _nm(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"], timeout=30)
@@ -1105,6 +1118,20 @@ def net_place_new(ssid: str, backup: bool) -> str:
     return ""
 
 
+def net_window_open(now: "float | None" = None, current=None) -> bool:
+    """Whether Wi-Fi may be changed from the app right now (see NET_WINDOW_S)."""
+    if NET_ALWAYS:
+        return True
+    now = time.time() if now is None else now
+    if now - START_AT < NET_WINDOW_S:
+        return True
+    return not (current or net_current)().get("ssid")    # not on Wi-Fi: it is being set up (or lost its network)
+
+
+NET_CLOSED = ("Wi-Fi changes from the app are only allowed for 15 minutes after the Scanner starts, or while it "
+              "isn't on Wi-Fi. Restart the Scanner (unplug it for a moment) to change it, or use the admin page.")
+
+
 def net_command(cmd: dict) -> None:
     """{"c":"net"} from the phone. Scans and joins take seconds, so they run on their own thread, one at a time."""
     v = str(cmd.get("v") or "status")
@@ -1118,6 +1145,11 @@ def net_command(cmd: dict) -> None:
         return
     if v not in ("status", "scan", "join", "forget", "order"):
         emit({"t": "net", "ok": False, "msg": f"Unknown Wi-Fi request: {v[:20]}"})
+        return
+    if v != "status" and not net_window_open():
+        doc = dict(net_current())
+        doc.update(ok=False, msg=NET_CLOSED, locked=True)
+        emit({"t": "net", **doc})
         return
     with NET["lock"]:
         if NET["busy"]:
@@ -6602,8 +6634,38 @@ def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | N
     return usb_reboot(now, failing)
 
 
+UPDATE_LOCK = "/run/wavelens/update.lock"
+
+
+def update_running(lock: "str | None" = None, unit_active=None) -> bool:
+    """Whether wavelens-update is installing or rolling back right now. It holds an flock on its lock file for
+    the whole job (the file itself is never removed, so its existence says nothing), and apply / rollback run in
+    the transient unit wavelens-update-run."""
+    lock = lock or UPDATE_LOCK
+    try:
+        import fcntl
+        fd = os.open(lock, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            return True                               # someone holds it: an update is running
+        finally:
+            os.close(fd)
+    except (OSError, ImportError):
+        pass                                          # no lock file yet: no update has run since boot
+    if unit_active is None:
+        def unit_active():
+            try:
+                return subprocess.run(["systemctl", "is-active", "-q", "wavelens-update-run"],
+                                      timeout=5).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+    return bool(unit_active())
+
+
 def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, stamp: "str | None" = None,
-               reboot=None) -> bool:
+               reboot=None, updating=None) -> bool:
     """Last resort for a radio stuck on USB: reboot the Pi, which always brings the port back. Off with
     WAVELENS_USB_REBOOT=0; never in the first ten minutes after a boot; at most once every six hours (the
     time is kept on disk, so it holds across the reboot). Otherwise say once that a replug is needed."""
@@ -6628,6 +6690,8 @@ def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, 
             uptime = 0.0
     if uptime < USB_REBOOT_MIN_UPTIME_S:
         return hold("the Pi booted less than ten minutes ago", replug)
+    if (updating or update_running)():               # never reboot in the middle of installing an update
+        return hold("an update is being installed", replug + " (the Pi is installing an update, so it won't reboot now)")
     try:
         with open(stamp) as f:
             last = float(json.load(f).get("at", 0))
@@ -6642,15 +6706,22 @@ def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, 
             json.dump({"at": wall, "ports": failing}, f)
     except OSError as e:
         return hold(f"can't record the reboot ({e})", replug)
-    USB_RESCUE["rebooting"] = True
     print(f"bridge: usb: radio stuck on USB port {', '.join(failing)} for {now - USB_RESCUE['stuck_since']:.0f} s "
           "and it can't be power-cycled; rebooting the Pi to get it back", file=sys.stderr)
-    emit({"t": "status", "msg": "A radio is stuck on USB: rebooting the Pi to get it back (about a minute)", "band": state["band"], "mode": state["mode"]})
     try:
         os.sync()
     except OSError:
         pass
-    reboot()
+    try:
+        reboot()
+    except (OSError, subprocess.SubprocessError) as e:  # didn't start: undo the stamp so rescue isn't off for 6 h
+        try:
+            os.remove(stamp)
+        except OSError:
+            pass
+        return hold(f"couldn't start the reboot ({e})", replug)
+    USB_RESCUE["rebooting"] = True
+    emit({"t": "status", "msg": "A radio is stuck on USB: rebooting the Pi to get it back (about a minute)", "band": state["band"], "mode": state["mode"]})
     return True
 
 
@@ -7232,7 +7303,7 @@ def run_peripheral(name: str) -> None:
     dev.add_characteristic(srv_id=1, chr_id=1, uuid=TX, value=[], notifying=False,
                            flags=["notify"], notify_callback=notify_cb)
     dev.add_characteristic(srv_id=1, chr_id=2, uuid=RX, value=[], notifying=False,
-                           flags=["write", "write-without-response"], write_callback=on_rx)
+                           flags=BLE_RX_FLAGS, write_callback=on_rx)
 
     def au_notify_cb(notifying, characteristic):
         chars["au"] = characteristic if notifying else None

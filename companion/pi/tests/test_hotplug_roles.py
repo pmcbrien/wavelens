@@ -109,8 +109,10 @@ class UsbRescue(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.stamp = os.path.join(self.tmp, "usb-reboot.json")
         real = b.usb_reboot
+        self.updating = False
         b.usb_reboot = lambda now, failing, **k: real(now, failing, uptime=k.get("uptime", 3600.0), stamp=self.stamp,
-                                                      reboot=lambda: self.reboots.append(now))
+                                                      reboot=k.get("reboot") or (lambda: self.reboots.append(now)),
+                                                      updating=lambda: self.updating)
 
     def run_(self, cmd):
         self.cmds.append(cmd)
@@ -184,6 +186,30 @@ class UsbRescue(unittest.TestCase):
         b = self.b
         self.assertFalse(b.usb_reboot(1000.0, ["3-2"], uptime=120.0))
         self.assertEqual(self.reboots, [])
+
+    def test_no_reboot_during_an_update(self):
+        self.updating = True
+        self.assertFalse(self.b.usb_reboot(1000.0, ["3-2"]))
+        self.assertEqual(self.reboots, [])
+        self.assertIn("update", self.b.USB_RESCUE["held"])
+        self.assertFalse(os.path.exists(self.stamp))
+
+    def test_failed_reboot_leaves_rescue_on(self):
+        def boom():
+            raise OSError("no systemctl")
+        self.assertFalse(self.b.usb_reboot(1000.0, ["3-2"], reboot=boom))
+        self.assertFalse(self.b.USB_RESCUE["rebooting"])
+        self.assertFalse(os.path.exists(self.stamp))      # so the next try isn't blocked for six hours
+
+    def test_update_lock_held_means_running(self):
+        import fcntl
+        lock = os.path.join(self.tmp, "update.lock")
+        self.assertFalse(self.b.update_running(lock, unit_active=lambda: False))    # no file: nothing running
+        with open(lock, "w") as f:
+            self.assertFalse(self.b.update_running(lock, unit_active=lambda: False))  # file left behind: not running
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertTrue(self.b.update_running(lock, unit_active=lambda: False))
+        self.assertTrue(self.b.update_running(lock, unit_active=lambda: True))
 
     def test_reboot_can_be_turned_off(self):
         with mock.patch.dict(os.environ, {"WAVELENS_USB_REBOOT": "0"}):

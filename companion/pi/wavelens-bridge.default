@@ -76,7 +76,12 @@ WAVELENS_ARGS=""
 # Bluetooth link, which is how a new Scanner gets onto the home network without a screen and keyboard. Like
 # every command on that link it is open to whoever connects to the Pi over Bluetooth, so once the Pi is on
 # your network you can turn it off here (0); the admin page's Wi-Fi tab keeps working either way.
+# With 1, changes (scan, join, forget, reorder, the saved list) are only taken in the first 15 minutes after the
+# Scanner starts or while it isn't on Wi-Fi; "always" takes them any time (anyone in Bluetooth range could then).
 WAVELENS_WIFI_SETUP=1
+
+# 1: the app's commands must come over an encrypted, paired Bluetooth link (phones ask to pair once).
+WAVELENS_BLE_ENCRYPT=0
 
 # Updates and the area from the app. The Companion screen's Check / Install / Roll back buttons and its Area
 # row send commands over the same Bluetooth link, open to whoever connects. 0 turns both off; the admin page's

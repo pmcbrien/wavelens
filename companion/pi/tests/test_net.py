@@ -90,6 +90,40 @@ class NetTest(unittest.TestCase):
         many = "\n".join(f" :Net {i:02d}:{i}:WPA2" for i in range(40))
         self.assertEqual(len(self.b.net_parse_scan(many)), self.b.NET_MAX)
 
+    def test_changes_closed_after_the_setup_window(self):
+        """4 Dec review #2: after the first 15 minutes a Pi on Wi-Fi refuses Wi-Fi changes from Bluetooth."""
+        b = self.b
+        start = b.START_AT
+        self.addCleanup(setattr, b, "START_AT", start)
+        b.START_AT = time.time() - 3600
+        for v in ("scan", "join", "forget", "order"):
+            self.sent.clear()
+            self.run_cmd({"c": "net", "v": v, "ssid": "Other", "psk": PASSWORD, "id": "x", "ids": []})
+            self.assertFalse(self.sent[-1]["ok"], v)
+            self.assertTrue(self.sent[-1].get("locked"), v)
+        self.assertFalse(any("connect" in c or "delete" in c for c in self.calls))
+        self.sent.clear()
+        self.run_cmd({"c": "net", "v": "status"})          # status still answers, without the saved list
+        self.assertEqual((self.sent[-1]["ssid"], self.sent[-1]["saved"]), ("Example Home", []))
+
+    def test_open_while_not_on_wifi(self):
+        b = self.b
+        start = b.START_AT
+        self.addCleanup(setattr, b, "START_AT", start)
+        b.START_AT = time.time() - 3600
+        b.net_current = lambda: {"ssid": "", "ip": ""}
+        self.run_cmd({"c": "net", "v": "scan"})
+        self.assertNotIn("locked", self.sent[-1])
+        self.assertEqual(len(self.sent[-1]["nets"]), 4)
+
+    def test_always_keeps_it_open(self):
+        b = self.b
+        start, always = b.START_AT, b.NET_ALWAYS
+        self.addCleanup(setattr, b, "START_AT", start)
+        self.addCleanup(setattr, b, "NET_ALWAYS", always)
+        b.START_AT, b.NET_ALWAYS = time.time() - 3600, True
+        self.assertTrue(b.net_window_open())
+
     def test_scan_command_reports_current_network_and_list(self):
         self.run_cmd({"c": "net", "v": "scan"})
         doc = self.sent[-1]
