@@ -1,1 +1,1 @@
-{"name": "Wavelens Spotter (esp32c5-cc1101)", "version": "2026.12.1.1", "new_install_prompt_erase": true, "builds": [{"chipFamily": "ESP32-C5", "parts": [{"path": "wavelens-esp32c5-cc1101-merged.bin?b=b4d84a0", "offset": 0}]}]}
+{"name": "Wavelens Spotter (esp32c5-cc1101)", "version": "2026.12.4", "new_install_prompt_erase": true, "builds": [{"chipFamily": "ESP32-C5", "parts": [{"path": "wavelens-esp32c5-cc1101-merged.bin?b=ae6463f", "offset": 0}]}]}
