@@ -82,6 +82,10 @@ try:
 except ImportError:                  # an install that predates it
     OWN = None
 try:
+    import radio_power               # noqa: E402  keep the dongles on USB on a weak supply (companion/pi/radio_power.py)
+except ImportError:                  # an install that predates it
+    radio_power = None
+try:
     import audioop                   # C-speed mixing/resampling; gone in Python 3.13 (the Pi images have it)
 except ImportError:
     audioop = None
@@ -2671,10 +2675,65 @@ def storm_gate(src: str) -> StormGate:
     return g
 
 
+# Keeping the dongles on USB (radio_power.py): under-voltage watch, staggered starts, quick-exit backoff,
+# and the rescue for a dongle that dropped off the bus. All no-ops on an install without the module.
+POWER = radio_power.Power() if radio_power else None
+GATE = radio_power.StartGate(POWER) if radio_power else None
+QUICK = radio_power.Backoff() if radio_power else None
+RESCUE = (radio_power.PortRescue(POWER, {
+    "log": lambda s: print("bridge: " + s, file=sys.stderr),
+    # once per stuck dongle, on the phone: software has done what it can
+    "notify": lambda s: emit({"t": "status", "msg": s, "band": state["band"], "mode": state["mode"]}),
+    # port writes can block for a minute while the kernel retries a hung device: never on the hot-plug thread
+    "bg": lambda fn: threading.Thread(target=fn, name="usb-rescue", daemon=True).start(),
+}) if radio_power else None)
+
+
+def radio_start_gate(dev: str) -> None:
+    """Wait our turn before a radio tool opens dev, so two tuners never power up in the same instant."""
+    if GATE is not None:
+        w = GATE.wait(dev)
+        if w >= 1.0:
+            print(f"bridge: usb: RTL-SDR {dev or '0'} waited {w:.1f} s so its start doesn't land on another's", file=sys.stderr)
+
+
+def power_low() -> bool:
+    return POWER is not None and POWER.low()
+
+
+def sweep_shed(dev: str) -> bool:
+    """Power is low and this dongle only sweeps: close it, so the listening dongle keeps the current it
+    needs. A dongle that also listens (a one-dongle unit) is never shed."""
+    return power_low() and bool(dev) and dev != LISTEN.get("dev") and len(usb_rtl_serials()) > 1
+
+
+def power_watch() -> None:
+    """Every 2 s: under-voltage now? Says when a low spell starts and ends, on the journal and the phone."""
+    if POWER is None:
+        return
+    while True:
+        try:
+            ch = POWER.poll(time.time())
+            if ch == "low":
+                held = POWER.hold
+                print(f"bridge: power: under-voltage (dip {POWER.dips}); pausing sweeps for {held:.0f} s so the "
+                      f"listening dongle stays on USB. Use a 5 V 5 A supply and a short, thick cable", file=sys.stderr)
+                emit({"t": "status", "msg": "Power is low: the sweep is paused so listening keeps working. "
+                      "Use the 5 V 5 A supply (27 W USB-C) and a short cable", "band": state["band"], "mode": state["mode"]})
+            elif ch == "ok":
+                print("bridge: power: supply is fine again; sweeps resume one dongle at a time", file=sys.stderr)
+                emit({"t": "status", "msg": "Power is back to normal: sweeping again", "band": state["band"], "mode": state["mode"]})
+        except Exception as e:  # noqa: BLE001
+            print(f"bridge: power: {e}", file=sys.stderr)
+        time.sleep(2)
+
+
 def spawn(cmd: str):
     """Start a radio tool with stdout piped. Its stderr is drained on a thread (hackrf_sweep and
     rtl_power write progress there constantly) and the last few lines kept, so that when the tool
     exits early the journal says why. Returns the process, or None if the tool isn't installed."""
+    if cmd.startswith("rtl_") and radio_power:
+        radio_start_gate(radio_power.device_of(cmd))
     try:
         p = subprocess.Popen(shlex.split(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except FileNotFoundError:
@@ -2741,7 +2800,15 @@ def run_once(cmd: str, handler, planned: bool = False, stop_when=None, stall_s: 
     for line in p.stdout:
         p.last_line = time.time()
         handler(line)
-    reap(p, cmd, planned or (stop_when is not None and stop_when()) or state["stalled"])
+    stopped = stop_when is not None and stop_when()
+    reap(p, cmd, planned or stopped or state["stalled"])
+    if QUICK is not None and not stopped and not state["stalled"]:
+        # A tool that exits at once (its dongle gone, or not opening) waits 1, 2, 4 … 30 s before the next
+        # try instead of being restarted every second for as long as the dongle is away.
+        key = (radio_power.device_of(cmd) if radio_power else "") or cmd.split()[0]
+        pause = QUICK.after(key, time.time() - p.started_at)
+        if pause:
+            time.sleep(pause)
     if state["stalled"]:
         print(f"bridge: {cmd.split()[0]} produced nothing for {stall_s:.0f} s: the dongle is hung", file=sys.stderr)
         if on_stall is not None:
@@ -3141,11 +3208,24 @@ def feed_rtl_power(specs: "list[str]", device: str = "", dwell_s: int = 15, ppm:
     device is an index or serial (rtl_power -d matches either). Each dongle gets its own thread."""
     sw = Sweep("rtlpower")          # one floor map keyed by Hz, so the ranges don't disturb each other
     dev = f" -d {shlex.quote(device)}" if device else ""
-    busy = lambda: listen_busy(device)      # the phone is listening on this dongle: stop, and wait
+    # stop, and wait: the phone is listening on this dongle, or power is low and this one only sweeps
+    busy = lambda: listen_busy(device) or sweep_shed(device)
 
     def wait_free():
-        while busy():
-            time.sleep(0.3)
+        told = False
+        while True:
+            if busy():
+                time.sleep(0.3); continue
+            if device and not device.isdigit() and device not in usb_rtl_serials():
+                # off the bus: don't start rtl_power on it (it exits at once, for hours); the rescue and
+                # the hot-plug watch bring it back, and this resumes the moment it is
+                if not told:
+                    print(f"bridge: sweep on {device}: waiting for the dongle to come back on USB", file=sys.stderr)
+                    told = True
+                time.sleep(2); continue
+            if told:
+                print(f"bridge: sweep on {device}: dongle is back; sweeping", file=sys.stderr)
+            return
     configured = list(specs)
     changed = lambda key: tuple(sweep_ranges(configured)) != key    # a band scan started or ended
     if len(specs) == 1:
@@ -5483,6 +5563,7 @@ def start_op25(mhz: float, mode: str, gen: int, blocked: tuple, held: int = 0):
         argv += ["-N", f"LNA:{int(LISTEN['gain'])}"]
     argv += ["-X", "-V", "-2", "-w", "-W", "127.0.0.1", "-u", str(OP25_UDP_PORT), "-T", tsv,
              "-l", f"http:127.0.0.1:{OP25_HTTP_PORT}", "-v", "1", "--nocrypt"]
+    radio_start_gate(dev)
     try:
         p = subprocess.Popen(argv, cwd=OP25_APPS, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except (FileNotFoundError, OSError) as e:
@@ -5533,6 +5614,7 @@ def start_tool(cmd: str, gen: int, attempts: int = 12, **kw):
     for attempt in range(attempts):
         if LISTEN["gen"] != gen:
             return None                      # superseded while we were getting the dongle
+        radio_start_gate(LISTEN["dev"] or "0")
         try:
             p = subprocess.Popen(shlex.split(cmd), stdout=kw.get("stdout", subprocess.DEVNULL), stderr=subprocess.PIPE)
         except FileNotFoundError:
@@ -6747,6 +6829,9 @@ def hotplug_watch() -> None:
             # Every 2 s: did the listening dongle drop and come back? (A brief USB drop re-enumerates it in
             # about a second; the decoder keeps the dead handle and the scanner goes silent until restarted.)
             now = usb_rtl_addresses()
+            if RESCUE is not None:
+                RESCUE.remember(radio_power.rtl_ports(), time.time())
+                RESCUE.step(time.time())
             dev = LISTEN.get("dev") or ""
             if listen_dongle_reenumerated(addr, now, dev):
                 print(f"bridge: hotplug: listening dongle {dev} dropped off USB and came back "
@@ -6757,7 +6842,11 @@ def hotplug_watch() -> None:
             addr = now
             if tick % 5 == 0:
                 hotplug_step(set(now), hackrf_on_usb())
-                usb_rescue(time.time())
+                # The last resort (a hub power cycle where a hub can switch, else rebooting the Pi): at once on
+                # installs without radio_power; with it, only after its gentler rungs (port re-link, controller
+                # reset) have each been tried on a dongle that is still gone, about three minutes in.
+                if RESCUE is None or RESCUE.exhausted():
+                    usb_rescue(time.time())
             if tick % 15 == 0 and op25_should_return(time.time()):
                 # dsd-fme stood in while APCO25 would not start; on a simulcast system it chops the audio,
                 # so go back to APCO25 between calls once it may be used again
@@ -7784,6 +7873,10 @@ def main() -> None:
         # Nothing names a radio: look at the bus and take what is there, whatever its serial. Re-done at
         # every start and (by hotplug_watch) while running. --rtl433 from the shell pipe still wins when given.
         AUTO["on"] = True
+        if radio_power:
+            # a cold start: dongles still enumerating (one failing its first try comes back a second later)
+            if not radio_power.settle(usb_rtl_addresses):
+                print("bridge: usb: the bus was still changing after 20 s; planning with what is there", file=sys.stderr)
         rtls, hackrf = probe_radios()
         plan = plan_radios(rtls, hackrf)
         for dev, role in plan["roles"]:
@@ -7799,7 +7892,10 @@ def main() -> None:
         if not rtls and not hackrf:
             print("bridge: auto: no radio on the bus yet — waiting; plug one in and it is taken up", file=sys.stderr)
     AUTO["known"] = set(usb_rtl_serials()); AUTO["hackrf"] = hackrf_on_usb()
+    if RESCUE is not None:
+        RESCUE.remember(radio_power.rtl_ports(), time.time())
     threading.Thread(target=hotplug_watch, daemon=True).start()
+    threading.Thread(target=power_watch, name="power-watch", daemon=True).start()
     if not a.no_spotters:
         globals()["HUB"] = spotters.Hub(emit, lambda s: print("bridge: " + s, file=sys.stderr))
         CAPS.append("df")                      # direction finding with its USB Spotters: "brg" on hits, {"c":"df"}

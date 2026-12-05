@@ -16,7 +16,9 @@ ExecStart=/usr/local/lib/wavelens/run-bridge.sh
 Restart=always
 RestartSec=5
 # rtl_433 / rtl_power can hang on the USB device when told to quit; don't wait systemd's default 90 s.
-TimeoutStopSec=8
+# 20 s, not 8: longer than the USB recovery helpers (uhubctl, port re-link: 6 s at most), so stopping the
+# bridge mid-rescue no longer gets it SIGKILLed.
+TimeoutStopSec=20
 # The bridge registers a GATT server and advertisement with BlueZ over D-Bus and
 # opens the SDR's USB device; root is the reliable way to get both on Raspberry Pi OS.
 User=root

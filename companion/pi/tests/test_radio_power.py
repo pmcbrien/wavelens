@@ -1,0 +1,322 @@
+"""Keeping the RTL-SDRs on USB (radio_power.py): power hold, staggered starts, backoff, bus settle, rescue.
+
+    python3 -m unittest companion/pi/tests/test_radio_power.py
+"""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import radio_power as rp  # noqa: E402
+
+
+class PowerTest(unittest.TestCase):
+    def test_dip_holds_low_then_ends(self):
+        v = {"now": False}
+        p = rp.Power(hold_s=30, reader=lambda: v["now"])
+        self.assertIsNone(p.poll(0))
+        v["now"] = True
+        self.assertEqual(p.poll(10), "low")
+        v["now"] = False
+        self.assertIsNone(p.poll(20))               # still inside the hold
+        self.assertTrue(p.low(39))
+        self.assertEqual(p.poll(41), "ok")
+
+    def test_repeated_dips_double_the_hold(self):
+        v = {"now": True}
+        p = rp.Power(hold_s=30, max_hold_s=100, reader=lambda: v["now"])
+        p.poll(0); v["now"] = False; p.poll(31)     # first spell: 30 s
+        v["now"] = True; p.poll(60)                 # again within 10 min: 60 s
+        self.assertEqual(p.hold, 60)
+        v["now"] = False; p.poll(121); v["now"] = True; p.poll(130)
+        self.assertEqual(p.hold, 100)               # capped
+        self.assertEqual(p.dips, 3)
+
+    def test_ok_for_waits_after_a_dip(self):
+        v = {"now": True}
+        p = rp.Power(hold_s=30, reader=lambda: v["now"])
+        self.assertTrue(p.ok_for(10, 0))            # never dipped
+        p.poll(0)
+        self.assertFalse(p.ok_for(10, 35))
+        self.assertTrue(p.ok_for(10, 41))
+
+    def test_reads_pi5_hwmon(self):
+        files = {"/sys/class/hwmon/hwmon3/name": "rpi_volt\n", "/sys/class/hwmon/hwmon3/in0_lcrit_alarm": "1\n"}
+        orig = rp.glob.glob
+        rp.glob.glob = lambda pat: ["/sys/class/hwmon/hwmon3"] if "hwmon" in pat else orig(pat)
+        try:
+            self.assertTrue(rp.read_undervoltage(read=files.get, run=lambda *a: None))
+        finally:
+            rp.glob.glob = orig
+
+    def test_reads_get_throttled_bit0(self):
+        orig = rp.glob.glob
+        rp.glob.glob = lambda pat: [] if "hwmon" in pat else orig(pat)
+        try:
+            self.assertTrue(rp.read_undervoltage(read=lambda p: None, run=lambda a, t: "throttled=0x50005\n"))
+            self.assertFalse(rp.read_undervoltage(read=lambda p: None, run=lambda a, t: "throttled=0x50000\n"))
+            self.assertIsNone(rp.read_undervoltage(read=lambda p: None, run=lambda a, t: None))
+        finally:
+            rp.glob.glob = orig
+
+
+class GateTest(unittest.TestCase):
+    def make(self, low=False):
+        clock = {"t": 100.0}
+        slept = []
+
+        def sleep(s):
+            slept.append(round(s, 2)); clock["t"] += s
+        power = rp.Power(reader=lambda: None)
+        if low:
+            power.low_until = 1e9
+        return rp.StartGate(power, gap_s=2.5, low_gap_s=6.0, sleep=sleep, clock=lambda: clock["t"]), clock, slept
+
+    def test_second_dongle_waits_its_turn(self):
+        g, clock, slept = self.make()
+        g.wait("A")
+        clock["t"] += 1.0
+        g.wait("B")
+        self.assertEqual(slept, [1.5])
+
+    def test_same_dongle_restart_is_not_delayed(self):
+        g, clock, slept = self.make()
+        g.wait("A"); g.wait("A")
+        self.assertEqual(slept, [])
+
+    def test_low_power_widens_the_gap(self):
+        g, clock, slept = self.make(low=True)
+        g.wait("A"); g.wait("B")
+        self.assertEqual(slept, [6.0])
+
+    def test_device_of(self):
+        self.assertEqual(rp.device_of("rtl_power -f 150M:174M:12.5k -d 28984051 -i 1 -"), "28984051")
+        self.assertEqual(rp.device_of("rtl_433 -F json -d :47126640 -f 433.92M"), "47126640")
+        self.assertEqual(rp.device_of("python3 rx.py --args rtl=47126640 -S 960000"), "47126640")
+        self.assertEqual(rp.device_of("rtl_fm -f 155M -"), "")
+
+
+class BackoffTest(unittest.TestCase):
+    def test_grows_and_resets(self):
+        b = rp.Backoff()
+        self.assertEqual([b.after("A", 0.3) for _ in range(7)], [1, 2, 4, 8, 16, 30, 30])
+        self.assertEqual(b.after("A", 15.0), 0.0)
+        self.assertEqual(b.after("A", 0.3), 1)
+        self.assertEqual(b.after("B", 0.3), 1)      # per dongle
+
+
+class SettleTest(unittest.TestCase):
+    def test_waits_for_a_late_dongle(self):
+        clock = {"t": 0.0}
+        seq = [{"A": "1-5"}] * 4 + [{"A": "1-6", "B": "3-4"}] * 30
+
+        def snap():
+            return seq[min(int(clock["t"] * 2), len(seq) - 1)]
+
+        def sleep(s):
+            clock["t"] += s
+        self.assertTrue(rp.settle(snap, quiet_s=4, timeout_s=20, sleep=sleep, clock=lambda: clock["t"]))
+        self.assertGreaterEqual(clock["t"], 6.0)    # did not plan with the first, half-enumerated view
+
+    def test_gives_up_on_a_bus_that_keeps_changing(self):
+        clock = {"t": 0.0}
+
+        def sleep(s):
+            clock["t"] += s
+        self.assertFalse(rp.settle(lambda: {"A": str(clock["t"])}, quiet_s=4, timeout_s=10, sleep=sleep, clock=lambda: clock["t"]))
+
+
+class FakeSys:
+    """A tiny /sys/bus/usb/devices for the rescue: two controllers, a dongle on each, a port state per port."""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp()
+        self.plat = os.path.join(self.dir, "platform")
+        self.root = os.path.join(self.dir, "devices")
+        os.makedirs(self.root)
+        self.writes = []
+        self.state = {"1-1": "configured", "3-1": "configured"}
+        for ctrl, buses in (("xhci-hcd.0", (1, 2)), ("xhci-hcd.1", (3, 4))):
+            cdir = os.path.join(self.plat, ctrl)
+            os.makedirs(os.path.join(self.plat, "driver"), exist_ok=True)
+            for b in buses:
+                os.makedirs(os.path.join(cdir, f"usb{b}"))
+                os.symlink(os.path.join(cdir, f"usb{b}"), os.path.join(self.root, f"usb{b}"))
+            os.symlink(os.path.join(self.plat, "driver"), os.path.join(cdir, "driver"))
+        self.plug("1-1", "47126640")
+        self.plug("3-1", "28984051")
+
+    def plug(self, port, sn):
+        d = os.path.join(self.root, port)
+        os.makedirs(d, exist_ok=True)
+        for k, v in (("idVendor", "0bda"), ("idProduct", "2838"), ("serial", sn)):
+            with open(os.path.join(d, k), "w") as f:
+                f.write(v + "\n")
+        self.state[port] = "configured"
+
+    def unplug(self, port, state):
+        import shutil
+        shutil.rmtree(os.path.join(self.root, port))
+        self.state[port] = state
+
+    def read(self, path):
+        if path.endswith("/state"):
+            for port, st in self.state.items():
+                if path == rp.port_sysfs(port, self.root) + "/state":
+                    return st + "\n"
+            return None
+        try:
+            with open(path) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def write(self, path, value):
+        self.writes.append((path.replace(self.dir, ""), value))
+        return True
+
+    def io(self, logs):
+        return {"read": self.read, "write": self.write, "run": lambda a, t: "", "sleep": lambda s: None,
+                "realpath": os.path.realpath, "log": logs.append}
+
+
+class RescueTest(unittest.TestCase):
+    def setUp(self):
+        self.fs = FakeSys()
+        self.logs = []
+        self.r = rp.PortRescue(None, self.fs.io(self.logs), root=self.fs.root, uhubctl=False)
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+
+    def test_rtl_ports_and_paths(self):
+        self.assertEqual(rp.rtl_ports(self.fs.root, self.fs.read), {"47126640": "1-1", "28984051": "3-1"})
+        self.assertTrue(rp.port_sysfs("3-1", "/s").endswith("/usb3/3-0:1.0/usb3-port1"))
+        self.assertTrue(rp.port_sysfs("1-1.2", "/s").endswith("/1-1/1-1:1.0/1-1-port2"))
+        self.assertTrue(rp.controller_of("3-1", self.fs.root).endswith("xhci-hcd.1"))
+
+    def test_keeps_dongles_awake(self):
+        self.assertTrue(any(p.endswith("/1-1/power/control") and v == "on" for p, v in self.fs.writes))
+        self.assertTrue(any(p.endswith("/3-1/power/control") and v == "on" for p, v in self.fs.writes))
+
+    def test_hung_dongle_gets_the_ladder(self):
+        self.fs.unplug("3-1", "powered")            # connected but never enumerated: the bench failure
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.assertEqual(self.r.step(5), [])        # not yet: give the kernel its own retries first
+        self.assertEqual(self.r.step(12), ["relink 3-1"])
+        self.assertEqual(self.r.step(20), [])       # backing off
+        self.assertEqual(self.r.step(45), ["reset xhci-hcd.1"])
+        names = [v for p, v in self.fs.writes if p.endswith(("/unbind", "/bind"))]
+        self.assertEqual(names, ["xhci-hcd.1", "xhci-hcd.1"])
+        self.assertFalse(self.r.exhausted())        # the bridge's reboot waits for the rungs here
+        self.assertEqual(self.r.step(170), ["relink 3-1"])     # no switchable hub: rung 3 falls back to re-link
+        self.assertTrue(self.r.exhausted())         # all tried and it is still gone: the reboot may have its turn
+        self.fs.plug("3-1", "28984051")
+        self.assertEqual(self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 200), ["28984051"])
+        self.assertEqual(self.r.gone, {})
+        self.assertFalse(self.r.exhausted())
+        self.assertIn("is back", self.logs[-1])
+
+    def test_never_resets_a_controller_a_working_device_shares(self):
+        self.fs.plug("3-2", "99999999")             # a second dongle on the same controller, working
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+        self.fs.unplug("3-1", "powered")
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.r.step(12)
+        self.assertEqual(self.r.step(45), ["relink 3-1"])      # not a controller reset
+        self.assertFalse(any(p.endswith("/unbind") for p, _ in self.fs.writes))
+
+    def test_unplugged_dongle_gets_only_a_light_relink(self):
+        self.fs.unplug("3-1", "not attached")
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.assertEqual(self.r.step(12), ["relink 3-1"])
+        self.assertEqual(self.r.step(60), [])
+        self.assertEqual(self.r.step(320), ["relink 3-1"])
+        self.assertFalse(any(p.endswith("/unbind") for p, _ in self.fs.writes))
+
+    def test_waits_for_good_power(self):
+        v = {"now": True}
+        power = rp.Power(hold_s=30, reader=lambda: v["now"])
+        r = rp.PortRescue(power, self.fs.io(self.logs), root=self.fs.root, uhubctl=False)
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+        self.fs.unplug("3-1", "powered")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        power.poll(1)
+        self.assertEqual(r.step(12), [])            # under-voltage: a rescue now only fails again
+        v["now"] = False
+        self.assertEqual(r.step(35), [])            # hold still on
+        self.assertEqual(r.step(42), ["relink 3-1"])  # ten good seconds after the hold
+
+    def test_finds_a_stuck_port_it_never_saw_a_dongle_on(self):
+        # the bench case: the dongle dropped before the bridge started, so no serial was ever remembered
+        logs = []
+        io = self.fs.io(logs)
+        io["stuck"] = lambda root, read: ["3-1"]
+        self.fs.unplug("3-1", "default")
+        r = rp.PortRescue(None, io, root=self.fs.root, uhubctl=False)
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+        self.assertIn("@3-1", r.gone)
+        self.assertEqual(r.step(12), ["relink 3-1"])
+        r.stuck = lambda root, read: []                       # the port is free again
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 20)
+        self.assertEqual(r.gone, {})
+        self.assertTrue(any("no longer stuck" in l for l in logs))
+
+    def test_stuck_ports_reads_port_states(self):
+        d = tempfile.mkdtemp()
+        for port, st in (("usb3/3-0:1.0/usb3-port1", "default"), ("usb3/3-0:1.0/usb3-port2", "not attached"),
+                         ("usb1/1-0:1.0/usb1-port1", "configured"), ("1-1/1-1:1.0/1-1-port3", "powered")):
+            os.makedirs(os.path.join(d, port))
+            with open(os.path.join(d, port, "state"), "w") as f:
+                f.write(st + "\n")
+        self.assertEqual(sorted(rp.stuck_ports(d)), ["1-1.3", "3-1"])
+
+    def test_port_writes_run_in_the_background_one_at_a_time(self):
+        jobs = []
+        io = self.fs.io(self.logs)
+        io["bg"] = jobs.append
+        r = rp.PortRescue(None, io, root=self.fs.root, uhubctl=False)
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+        self.fs.unplug("3-1", "powered")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        before = len(self.fs.writes)
+        self.assertEqual(r.step(12), ["relink 3-1"])
+        self.assertEqual(len(self.fs.writes), before)          # nothing written on the caller's thread
+        self.assertEqual(r.step(45), [])                       # the last step hasn't finished: wait
+        jobs.pop()()
+        self.assertTrue(self.fs.writes[-1][0].endswith("usb3-port1/disable"))
+        self.assertEqual(r.step(45), ["reset xhci-hcd.1"])
+
+    def test_tells_the_phone_once_when_software_cant_help(self):
+        said = []
+        io = self.fs.io(self.logs)
+        io["notify"] = said.append
+        r = rp.PortRescue(None, io, root=self.fs.root, uhubctl=False)
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+        self.fs.unplug("3-1", "powered")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        t = 12
+        for _ in range(5):
+            r.step(t); t = r.gone["28984051"]["next"]
+        self.assertEqual(len(said), 1)
+        self.assertIn("Unplug it", said[0])
+
+    def test_uhubctl_only_for_external_hubs(self):
+        pi5 = ("Current status for hub 3 [1d6b:0002 Linux xhci-hcd xHCI Host Controller xhci-hcd.1, USB 2.00, 2 ports, ppps]\n"
+               "  Port 1: 0503 power highspeed enable connect [0bda:2838 Nooelec NESDR SMArt v5 28984051]\n")
+        hub = pi5 + "Current status for hub 1-1 [2109:2817 VIA Labs USB2.0 Hub, USB 2.10, 4 ports, ppps]\n"
+        for out, want in ((pi5, False), (hub, True), ("No compatible devices detected!\n", False), (None, False)):
+            io = self.fs.io(self.logs); io["run"] = lambda a, t, out=out: out
+            self.assertEqual(rp.PortRescue(None, io, root=self.fs.root).uhubctl_ok(), want)
+
+    def test_tells_once_after_the_ladder_and_keeps_trying(self):
+        self.fs.unplug("3-1", "powered")
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        t = 12
+        for _ in range(4):
+            self.assertTrue(self.r.step(t)); t = self.r.gone["28984051"]["next"]
+        self.assertEqual(sum("has not come back" in l for l in self.logs), 1)
+        self.assertTrue(self.r.step(t))             # every 15 min from here, for good
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -142,7 +142,7 @@ class HubTest(unittest.TestCase):
         del self.ports["platform-x-usb-0:1.2:1.0-port0"]
         self.assertTrue(wait(lambda: len(self.hub.units) == 1, 12))
         self.assertTrue(any("unplugged" in l for l in self.logs))
-        self.assertTrue(wait(lambda: self.a.mode == "both"), "a lone Spotter should go back to Wi-Fi + Bluetooth")
+        self.assertTrue(wait(lambda: self.a.mode == "both", 25), "a lone Spotter should go back to Wi-Fi + Bluetooth")
 
 
     def test_direction_finding(self):
