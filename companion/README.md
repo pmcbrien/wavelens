@@ -343,14 +343,14 @@ python.org's installers; `apt install python3-tk` on Debian/Ubuntu.
 computer's speakers (the IMA ADPCM decoder in it is the reference for the frame format above).
 One central at a time: disconnect the phone first.
 
-## Two companions at once
+## More than one companion
 
-The app holds two BLE links: the **main companion** (everything — listening, the scanner, spectrum, journal; the
-Pi) and a **second companion** (a Wi-Fi / BLE sniffer: a bare ESP32). Pair the second from More → Companion
-radio → "Second companion" → Find → *Pair as second*. Its `wifi` / `ble` / `rf` lines join the same pipeline,
+The app holds a **main companion** (everything — listening, the scanner, spectrum, journal; the Pi) and, on
+Android, up to four more (Wi-Fi / BLE sniffers: bare ESP32s, or a Pi). Pair another from More → Companion
+radio → *Add a companion* → Find → *Pair*. Each extra one's `wifi` / `ble` / `rf` lines join the same pipeline,
 tagged by `src`; it gets the same `mode` / `band` / `ch` / `park` commands as the main one; `listen`, `spec`,
-`log` and audio are never sent to it. Both reconnect on their own. A companion's own advertisement is never
-adopted as the other link.
+`log` and audio are never sent to it. All reconnect on their own. A companion's own advertisement is never
+adopted as another link.
 
 **Up to five links on Android.** The app holds a main companion plus up to four more at once (Companion
 screen → Add a companion), so a Pi and four Spotters can all be linked over Bluetooth for direction finding
@@ -547,12 +547,20 @@ The phone keeps RSSI history, so repeats are useful; floods are not.
                                      // "admin":8080} — the network it is on ("" = none), its LAN address, admin port
 {"c":"net","v":"scan"}               // …the same plus "nets":[{"s":"name","sig":0-100,"sec":"WPA2"|"","on":bool}],
                                      // strongest first, one row per name, hidden ones left out, at most 12
-{"c":"net","v":"join","ssid":"…","psk":"…","hidden":false}   // join it (psk "" = open). First a {"t":"net","busy":
-                                     // "join","msg"} line, then within a minute {"t":"net",…,"ok":bool,"msg"} in
-                                     // plain words. The password is never logged or sent back. One request at a
-                                     // time. Off with WAVELENS_WIFI_SETUP=0. No forget / rename here: admin page.
-                                     // This is the one command that may not fit a write: the bridge joins pieces
-                                     // until the newline.
+{"c":"net","v":"join","ssid":"…","psk":"…","hidden":false,"backup":false}   // join it (psk "" = open). First a
+                                     // {"t":"net","busy":"join","msg"} line, then within a minute {"t":"net",…,
+                                     // "ok":bool,"msg"} in plain words. The password is never logged or sent back.
+                                     // One request at a time. Off with WAVELENS_WIFI_SETUP=0. "backup":true (cap
+                                     // "netsaved") saves it below every other network, e.g. a phone hotspot; any
+                                     // other join becomes the most preferred. This is the one command that may not
+                                     // fit a write: the bridge joins pieces until the newline.
+// Cap "netsaved" (Pi 2026.11.28.2+): every {"t":"net"} answer also carries "saved":[{"id":uuid,"s":"name","pri":n,
+// "on":bool,"backup":bool}], most preferred first (a hotspot the Pi hosts itself is left out).
+{"c":"net","v":"forget","id":"<uuid>"}            // forget a saved network; if the Pi is on it, it joins another
+                                     // saved one in range. Answers with the list as it now stands, "ok" and "msg".
+{"c":"net","v":"order","ids":["<uuid>",…],"backup":["<uuid>",…]}   // the whole saved list, most preferred first;
+                                     // "backup" ones are joined only when none of "ids" is in range. While on a
+                                     // backup the Pi looks for a preferred network every 60 s and moves back to it.
 {"c":"blink","v":5}                  // identify: flash the LED for v seconds (1–30)
 {"c":"name","v":"Dads-Truck"}        // rename: the name it advertises and reports in its hello, instead of
                                      // Wavelens-XXXX. 1–20 letters, digits, - or _; "" puts the default back.

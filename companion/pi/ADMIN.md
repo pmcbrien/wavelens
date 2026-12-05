@@ -137,7 +137,11 @@ admin page is. *Other network…* is for a network that hides its name.
 - The password is not written to the Pi's log or sent back. NetworkManager stores it on the Pi, as it does
   for any saved network.
 - If the Pi was on another network it leaves that one. After a wrong password it normally goes back to the network it was on.
-- Forgetting a saved network and renaming the Pi stay on this page's **Wi-Fi** tab.
+- **Saved networks** (Pi software 2026.11.28.2 or later): the app lists the networks the Pi remembers. Move one
+  up or down to choose which it prefers, mark one as a backup, or **Forget** it. The Pi joins the highest one
+  in range. Tick *Use only as a backup* when joining a phone hotspot: the Pi uses it only when no other saved
+  network is in range, and goes back to yours within about a minute of it coming back. On older Pi software,
+  forget networks on this page's **Wi-Fi** tab instead.
 - The Bluetooth link to a Scanner is not paired or encrypted, so do this at home, not in a public place.
   Anyone in Bluetooth range who connects to the Pi could use it too; to switch it off once the Pi is set up,
   turn off **Wi-Fi set-up from the app** on the **Settings** page (*Bluetooth and remote access*).
