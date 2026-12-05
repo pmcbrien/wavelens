@@ -261,3 +261,48 @@ class UsbRescue(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FlappingDongle(unittest.TestCase):
+    """4 Dec 2026, bench Pi 5: the only dongle left dropped off USB each time something started receiving on it.
+    rtl_433, the sweep and the listener all had it, and each restart made it drop again: 133 times in two hours."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.b = load_bridge()
+
+    def test_rtl433_keeps_off_the_listening_dongle(self):
+        b = self.b
+        self.assertTrue(b.rtl433_must_yield("47126640", "47126640", set()))
+        self.assertTrue(b.rtl433_must_yield("47126640", "", {"47126640"}))
+        self.assertFalse(b.rtl433_must_yield("47126640", "28984051", {"28984051"}))
+        self.assertFalse(b.rtl433_must_yield("", "", set()))
+
+    def test_rtl433_slows_down_when_it_keeps_dying(self):
+        b = self.b
+        self.assertEqual([b.rtl433_retry_s(n) for n in range(0, 8)], [5, 5, 10, 20, 40, 80, 120, 120])
+
+    def test_rare_drops_restart_at_once(self):
+        b = self.b
+        self.assertEqual(b.flap_hold([1000.0], 1000.0, 0), (0.0, 0))
+        self.assertEqual(b.flap_hold([1000.0, 1050.0], 1050.0, 0), (0.0, 0))
+        self.assertEqual(b.flap_hold([1000.0, 1200.0, 1400.0], 1400.0, 0), (0.0, 0))     # spread out: not a run
+
+    def test_a_run_of_drops_is_left_alone_longer_each_time(self):
+        b = self.b
+        times, level, holds, t = [], 0, [], 1000.0
+        for _ in range(8):
+            times.append(t)
+            hold, level = b.flap_hold(times, t, level)
+            holds.append(hold)
+            t += 10 + hold
+        self.assertEqual(holds[:2], [0.0, 0.0])
+        self.assertEqual(holds[2], 30.0)                       # the third drop inside 90 s: hold off
+        self.assertTrue(all(h in (0.0, 30.0, 60.0, 120.0, 300.0) for h in holds))
+        self.assertEqual(max(holds), sorted(holds)[-1])
+        self.assertGreaterEqual(level, 1)
+
+    def test_quiet_spell_resets_the_level(self):
+        b = self.b
+        hold, level = b.flap_hold([0.0, 10.0, 20.0, 5000.0], 5000.0, 3)
+        self.assertEqual((hold, level), (0.0, 0))

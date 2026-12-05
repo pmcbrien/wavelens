@@ -6518,9 +6518,21 @@ def feed_stdin(mode: str) -> None:
 def feed_rtl433_child(dev: str, extra: str = "") -> None:
     """Run rtl_433 ourselves on this dongle (auto plan): restart it when it exits, give up on it for a
     minute if it can't open the dongle, and keep the rest of the bridge up either way."""
+    fails, yielded = 0, False
     while True:
         if dev not in usb_rtl_serials():
             time.sleep(10); continue
+        if rtl433_must_yield(dev, LISTEN.get("dev") or "", SWEEP_DEVS):
+            # The dongle was given listening and the sweep while this loop slept (it dropped off USB and came
+            # back as the only radio): three programs opening one dongle in turn reset it every ten seconds.
+            if not yielded:
+                yielded = True
+                print(f"bridge: rtl_433: {dev} is listening / sweeping now; sensors stop on it until another dongle takes that over",
+                      file=sys.stderr)
+                if AUTO.get("rtl433") == dev:
+                    AUTO["rtl433"] = None
+            time.sleep(10); continue
+        yielded = False
         cmd = f"rtl_433 -F json -d :{dev} {extra or region_packs.rtl433_args(REGION['pack'], RTL433_DEFAULT_ARGS)}"
         p = spawn(cmd)
         RTL433_CHILD["p"] = p
@@ -6530,8 +6542,39 @@ def feed_rtl433_child(dev: str, extra: str = "") -> None:
             line = line.strip()
             if line.startswith("{"):
                 feed_rtl433(line)
+        ran = time.time() - getattr(p, "started_at", time.time())
         reap(p, cmd)
-        time.sleep(5)
+        fails = 0 if ran > 60 else fails + 1          # a run that dies within a minute, again and again: slow down
+        time.sleep(rtl433_retry_s(fails))
+
+
+def rtl433_must_yield(dev: str, listen_dev: str, sweep_devs) -> bool:
+    """rtl_433 keeps off a dongle that is the listening dongle or is being swept with rtl_power."""
+    return bool(dev) and (dev == listen_dev or dev in sweep_devs)
+
+
+def rtl433_retry_s(fails: int) -> float:
+    """Seconds before rtl_433 is started again: 5 s after an ordinary exit, doubling to two minutes when it keeps
+    dying at once (a dongle that drops off USB each time it is opened is only made worse by opening it every 5 s)."""
+    return float(min(120, 5 * 2 ** max(0, fails - 1)))
+
+
+FLAP_WINDOW_S = 90.0        # the listening dongle re-enumerating this often ...
+FLAP_COUNT = 3              # ... this many times is not a one-off drop: it resets whenever it starts receiving
+FLAP_HOLD_S = (30.0, 60.0, 120.0, 300.0)    # how long listening is left alone after each run of drops
+FLAPS = {"at": [], "level": 0, "until": 0.0, "told": 0.0, "pending": False}
+
+
+def flap_hold(times: "list[float]", now: float, level: int) -> "tuple[float, int]":
+    """(seconds to leave the dongle alone, the new level) after a re-enumeration at `now`, given the earlier ones.
+    0 s while drops are rare. A quiet ten minutes brings the level back to 0."""
+    earlier = [t for t in times if t < now]
+    if not earlier or now - max(earlier) > 600:
+        level = 0
+    recent = [t for t in times if now - t <= FLAP_WINDOW_S]
+    if len(recent) < FLAP_COUNT:
+        return 0.0, level
+    return FLAP_HOLD_S[min(level, len(FLAP_HOLD_S) - 1)], level + 1
 
 
 RTL433_DEFAULT_ARGS = "-f 315M -f 433.92M -f 915M -H 30 -g 40"
@@ -6833,9 +6876,35 @@ def hotplug_watch() -> None:
                 RESCUE.remember(radio_power.rtl_ports(), time.time())
                 RESCUE.step(time.time())
             dev = LISTEN.get("dev") or ""
+            t = time.time()
             if listen_dongle_reenumerated(addr, now, dev):
-                print(f"bridge: hotplug: listening dongle {dev} dropped off USB and came back "
-                      f"({addr[dev]} -> {now[dev]}); restarting the decoder on it", file=sys.stderr)
+                FLAPS["at"] = [x for x in FLAPS["at"] if t - x <= 900] + [t]
+                hold, FLAPS["level"] = flap_hold(FLAPS["at"], t, FLAPS["level"])
+                if hold:
+                    # It drops each time something starts receiving on it. Restarting the decoder at once only
+                    # makes it drop again (133 times in two hours on the bench Pi, 4 Dec 2026, until the port
+                    # stopped enumerating): leave it alone for a while, and say what it is.
+                    FLAPS["until"], FLAPS["pending"] = t + hold, True
+                    if t - FLAPS["told"] > 600:
+                        FLAPS["told"] = t
+                        print(f"bridge: hotplug: listening dongle {dev} has dropped off USB {len(FLAPS['at'])} times in a row, "
+                              "each time just after it starts receiving. That is the dongle losing power or its USB "
+                              "connection, not the decoder: try it straight in another port, a shorter cable or a "
+                              "powered hub. Leaving it alone for a while between tries", file=sys.stderr)
+                        emit({"t": "status", "msg": f"RTL-SDR {dev} keeps dropping off USB when it starts receiving: check its "
+                                                    "cable or port, or use a powered hub. Trying again shortly",
+                              "band": state["band"], "mode": state["mode"]})
+                    print(f"bridge: hotplug: listening dongle {dev} dropped off USB and came back "
+                          f"({addr[dev]} -> {now[dev]}); waiting {hold:.0f} s before using it again", file=sys.stderr)
+                else:
+                    print(f"bridge: hotplug: listening dongle {dev} dropped off USB and came back "
+                          f"({addr[dev]} -> {now[dev]}); restarting the decoder on it", file=sys.stderr)
+                    op25_unbench("the listening dongle reconnected")
+                    if LISTEN["req"] is not None:
+                        listen_resolve(LISTEN["mode"], "the listening dongle reconnected")
+            elif FLAPS["pending"] and t >= FLAPS["until"] and dev in now:
+                FLAPS["pending"] = False
+                print(f"bridge: hotplug: trying the listening dongle {dev} again", file=sys.stderr)
                 op25_unbench("the listening dongle reconnected")
                 if LISTEN["req"] is not None:
                     listen_resolve(LISTEN["mode"], "the listening dongle reconnected")
