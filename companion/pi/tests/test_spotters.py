@@ -94,8 +94,41 @@ class HubTest(unittest.TestCase):
         self.hub = spotters.Hub(self.sent.append, self.logs.append)
 
     def tearDown(self):
-        for u in list(self.hub.units.values()):
-            u.stop = True
+        self.hub.close()                        # or its watcher goes on opening the next test's boards
+        for b in (self.a, self.b):
+            b.alive = False
+
+    def test_overlapping_role_changes_end_on_the_last_one(self):
+        """The first hello's default job, the hub's plan and a later return to the default, overlapping: the
+        board must end on the last job asked for (it used to stay on the planned one)."""
+        self.assertTrue(wait(lambda: self.a.hosted and self.a.mode == "ble"))
+        unit = next(u for u in self.hub.units.values() if u.dev == self.a.path)
+        for _ in range(5):
+            unit.applied, unit.role = "", "both"
+            slow = threading.Thread(target=unit.apply_role)     # as the board's first hello does
+            real_sleep, spotters.time.sleep = spotters.time.sleep, lambda s: real_sleep(0.3 if s == 0.05 else s)
+            try:
+                slow.start()
+                real_sleep(0.1)                                 # mid-way through sending "both"
+                unit.role = "ble"
+                unit.apply_role()                               # the hub's plan
+                slow.join()
+            finally:
+                spotters.time.sleep = real_sleep
+            self.assertTrue(wait(lambda: self.a.mode == "ble"))
+            unit.role = "both"
+            unit.apply_role()                                   # the other Spotter was unplugged
+            self.assertTrue(wait(lambda: self.a.mode == "both", 3), "left on Bluetooth only")
+
+    def test_a_closed_hub_leaves_later_boards_alone(self):
+        self.assertTrue(wait(lambda: self.a.hosted and self.b.hosted))
+        self.hub.close()
+        self.assertEqual(self.hub.units, {})
+        late = FakeBoard("Wavelens-CCCC")
+        self.ports["platform-x-usb-0:1.3:1.0-port0"] = late.path
+        time.sleep(1.0)
+        self.assertFalse(late.hosted)
+        self.assertEqual(late.got, [])
 
     def test_host_auto_roles_and_relay(self):
         self.assertTrue(wait(lambda: self.a.hosted and self.b.hosted), "boards were not hosted")
@@ -142,7 +175,7 @@ class HubTest(unittest.TestCase):
         del self.ports["platform-x-usb-0:1.2:1.0-port0"]
         self.assertTrue(wait(lambda: len(self.hub.units) == 1, 12))
         self.assertTrue(any("unplugged" in l for l in self.logs))
-        self.assertTrue(wait(lambda: self.a.mode == "both", 25), "a lone Spotter should go back to Wi-Fi + Bluetooth")
+        self.assertTrue(wait(lambda: self.a.mode == "both"), "a lone Spotter should go back to Wi-Fi + Bluetooth")
 
 
     def test_direction_finding(self):

@@ -202,8 +202,9 @@ def role_label(role: str) -> str:
 
 
 class Unit:
-    def __init__(self, uid: str, dev: str, hub: "Hub"):
+    def __init__(self, uid: str, dev: str, hub: "Hub", start: bool = True):
         self.uid, self.dev, self.hub = uid, dev, hub
+        self.role_lock = threading.RLock()              # one apply_role at a time (see apply_role)
         self.fd: "int | None" = None
         self.role = "both"
         self.hosted = False
@@ -218,7 +219,11 @@ class Unit:
         self.face = ""                                  # which way its antenna faces ("" = not set), from its hello
         self.caps: "list[str]" = []
         self.chip = ""
-        threading.Thread(target=self.run, name=f"spotter {uid[-12:]}", daemon=True).start()
+        if start:
+            self.start()
+
+    def start(self) -> None:
+        threading.Thread(target=self.run, name=f"spotter {self.uid[-12:]}", daemon=True).start()
 
     # -- serial
     def open(self) -> None:
@@ -260,14 +265,22 @@ class Unit:
         return bool(self.face) and self.hub.faced_count() >= 2
 
     def apply_role(self) -> None:
-        key = self.role + ("+df" if self.df_on() else "")
-        if self.applied == key:
-            return
-        for c in role_commands(self.role, df=self.df_on()):
-            self.send(c)
-            time.sleep(0.05)
-        self.applied = key
-        self.hub.log(f"spotters: {self.label()} ({self.name or 'ESP32'}): {role_label(self.role)}")
+        """Send the board its job, once per change. Called from this unit's own thread (on its hello) and from
+        the hub's (a Spotter plugged in or out, a job picked). Without the lock two calls overlapped: the board's
+        first hello began sending the default job, the hub's plan sent the real one, and the first call then
+        finished and recorded the default as applied. The board was left on the planned job with the default
+        marked as sent, so going back to the default later (the other Spotter unplugged) sent nothing."""
+        with self.role_lock:
+            role = self.role
+            df = self.df_on()
+            key = role + ("+df" if df else "")
+            if self.applied == key:
+                return
+            for c in role_commands(role, df=df):
+                self.send(c)
+                time.sleep(0.05)
+            self.applied = key
+            self.hub.log(f"spotters: {self.label()} ({self.name or 'ESP32'}): {role_label(role)}")
 
     def paused_now(self) -> bool:
         try:
@@ -380,6 +393,7 @@ class Hub:
         self.on_change = None
         self.bearings = Bearings()
         self.df_asked: "dict[str, float]" = {}          # device -> when its last converge was sent
+        self.closed = threading.Event()
         threading.Thread(target=self.watch, name="spotters", daemon=True).start()
 
     def emit(self, obj: dict) -> None:
@@ -515,9 +529,19 @@ class Hub:
         return [u.info() for _, u in sorted(self.units.items())]
 
     # -- hot-plug
+    def close(self) -> None:
+        """Stop looking for Spotters and let go of the ones held. The bridge keeps its one Hub for life; the tests
+        make one per test, and a Hub left running went on opening the next test's boards and sending them its own
+        jobs (the cause of the now-and-then failures of test_unplug and test_pause_for_flasher_then_resume)."""
+        self.closed.set()
+        for unit in list(self.units.values()):
+            unit.stop = True
+            unit.close()
+        self.units.clear()
+
     def watch(self) -> None:
         seen_mtime = self.roles_mtime()
-        while True:
+        while not self.closed.is_set():
             try:
                 m = self.roles_mtime()
                 if m != seen_mtime:                         # the admin page changed a job
@@ -533,12 +557,16 @@ class Hub:
                     self.units[uid].stop = True
                     self.units[uid].close()
                     del self.units[uid]
+                if self.closed.is_set():
+                    return
                 for uid in sorted(new):
                     self.log(f"spotters: ESP32 on {port_label(uid)} ({now[uid]})")
-                    self.units[uid] = Unit(uid, now[uid], self)
+                    unit = Unit(uid, now[uid], self, start=False)
+                    self.units[uid] = unit               # listed before its thread runs: a board is never hosted
+                    unit.start()                         # by a unit the hub doesn't know yet
                 if gone or new:
                     self.replan()
                     self.changed()
             except Exception as e:
                 self.log(f"spotters: scan failed ({e})")
-            time.sleep(5)
+            self.closed.wait(5)
