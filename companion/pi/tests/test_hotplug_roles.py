@@ -102,7 +102,7 @@ class UsbRescue(unittest.TestCase):
             p = mock.patch.object(target, name, fake)   # shared modules: undo after each test
             p.start(); self.addCleanup(p.stop)
         b.USB_RESCUE.update({"seen_at": 0.0, "stuck_since": 0.0, "tries": [], "gave_up": False,
-                             "rebooting": False, "held": "", "radios": None})
+                             "rebooting": False, "held": "", "radios": None, "ports": []})
         self.cmds = []
         self.reboots = []
         self.tmp = tempfile.mkdtemp()
@@ -169,9 +169,24 @@ class UsbRescue(unittest.TestCase):
 
     def test_recovery_resets_the_clock(self):
         self.rescue(1000.0, switchable=False)
-        self.rescue(1100.0, switchable=False, klog="")            # came back
+        self.rescue(1100.0, switchable=False, klog="", missing=set())   # came back
         self.assertFalse(self.rescue(1150.0, switchable=False))
         self.assertFalse(self.rescue(1230.0, switchable=False))   # only 80 s stuck this time
+        self.assertEqual(self.reboots, [])
+
+    def test_kernel_going_quiet_is_not_recovery(self):
+        """1 Dec 2026, 22:54: the kernel gave up on port 3-2 after a few seconds and logged nothing more;
+        the radio stayed gone, and the empty 60 s log window used to reset the clock, so it never rebooted."""
+        self.rescue(1000.0, switchable=False)
+        self.assertFalse(self.rescue(1011.0, switchable=False))
+        for t in (1060.0, 1090.0, 1110.0):
+            self.assertFalse(self.rescue(t, switchable=False, klog=""))
+        self.assertTrue(self.rescue(1121.0, switchable=False, klog=""))
+        self.assertEqual(self.reboots, [1121.0])
+
+    def test_quiet_kernel_with_nothing_stuck_never_acts(self):
+        for t in (1000.0, 1200.0):
+            self.assertFalse(self.rescue(t, switchable=False, klog=""))
         self.assertEqual(self.reboots, [])
 
     def test_reboot_at_most_once_in_six_hours(self):

@@ -6458,7 +6458,7 @@ AUTO = {"on": False, "known": set(), "hackrf": False, "args": None, "listen_home
 
 
 USB_RESCUE = {"seen_at": 0.0, "stuck_since": 0.0, "tries": [], "gave_up": False, "rebooting": False, "held": "",
-              "radios": None}      # RTL-SDR serials this Pi has had on its bus (kept on disk; see usb_known_radios)
+              "radios": None, "ports": []}      # RTL-SDR serials this Pi has had on its bus (kept on disk; see usb_known_radios)
 USB_RESCUE_AFTER_S = 10.0          # a port with something on it that won't enumerate, this long, is a hung radio
 USB_RESCUE_GAP_S = 120.0           # at most one power cycle every two minutes ...
 USB_RESCUE_PER_HOUR = 3            # ... and three an hour; then fall back to a reboot (below)
@@ -6591,9 +6591,17 @@ def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | N
     if USB_RESCUE["rebooting"]:
         return False
     failing = usb_enum_failing(run("journalctl -k --since -60s -o cat --no-pager") if klog is None else klog) if missing else []
+    if failing:
+        USB_RESCUE["ports"] = failing
+    elif missing and USB_RESCUE["stuck_since"]:
+        # The kernel retries a dead port for a few seconds, then disables it and logs nothing more, so the
+        # 60 s window empties while the radio is still gone (1 Dec 2026, 22:54: port 3-2 dead, never
+        # rebooted). Once stuck, stay stuck until the missing radio is back on the bus.
+        failing = USB_RESCUE["ports"]
     if not failing:
         USB_RESCUE["seen_at"] = USB_RESCUE["stuck_since"] = 0.0
         USB_RESCUE["held"] = ""
+        USB_RESCUE["ports"] = []
         return False
     if not USB_RESCUE["stuck_since"]:
         USB_RESCUE["stuck_since"] = now or 1e-9
