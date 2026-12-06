@@ -260,6 +260,10 @@ class RescueTest(unittest.TestCase):
         r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 20)
         self.assertEqual(r.gone, {})
         self.assertTrue(any("no longer stuck" in l for l in logs))
+        for t in (22, 24, 26):                                # it used to come back as "gone" and be logged
+            r.remember(rp.rtl_ports(self.fs.root, self.fs.read), t)     # as freed again every two seconds
+        self.assertEqual(r.gone, {})
+        self.assertEqual(sum("no longer stuck" in l for l in logs), 1)
 
     def test_stuck_ports_reads_port_states(self):
         d = tempfile.mkdtemp()

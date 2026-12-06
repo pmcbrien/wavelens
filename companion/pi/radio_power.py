@@ -272,7 +272,7 @@ class PortRescue:
             self.log(f"usb: RTL-SDR {sn} is back on {ports[sn]} after {now - g['since']:.0f} s"
                      + (f" ({g['tries']} rescue step{'s' if g['tries'] != 1 else ''})" if g["tries"] else ""))
         for sn in set(self.seen) - set(ports):
-            if sn not in self.gone:
+            if sn not in self.gone and not sn.startswith("@"):      # "@port" entries are stuck ports, not dongles
                 self.gone[sn] = {"since": now, "tries": 0, "next": now + self.LADDER_S[0], "told": False}
         for sn, port in ports.items():
             if self.seen.get(sn) != port or sn not in self.present:
@@ -292,7 +292,7 @@ class PortRescue:
                 self.log(f"usb: something on {port} is plugged in but not answering (port says {self.port_state(port) or '?'})")
         for key in [k for k in self.gone if k.startswith("@") and self.seen[k] not in stuck]:
             g = self.gone.pop(key)
-            self.log(f"usb: {self.seen[key]} is no longer stuck after {now - g['since']:.0f} s")
+            self.log(f"usb: {self.seen.pop(key)} is no longer stuck after {now - g['since']:.0f} s")
         return back
 
     def exhausted(self) -> bool:
