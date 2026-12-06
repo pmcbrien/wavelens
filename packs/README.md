@@ -68,3 +68,15 @@ Categories: ALPR, ACOUSTIC, DRONE, TOOL, LE_GEAR, TRACKER, TRAFFIC_SENSOR, CAMER
 - Bands: the country's national spectrum plan (the regulator's frequency allocation table), and mobile operators' published band plans.
 - Identifiers: the IEEE OUI registry and Bluetooth SIG assigned numbers. Name or SSID patterns from field observation are fine with `"verified": false` and a note saying where they were seen.
 - Everything is a hint. A vendor prefix means *this maker's hardware is nearby*, never a confirmed device.
+
+## Codes packs (desktop app): radio codes that follow the department
+
+The desktop app's Log tags a transmission by the codes said in it (`[CRASH]`, `[DOMESTIC]`). Ten-codes and signals mean different things in different departments, so a **codes pack** gives each department its own. It is a separate JSON file (`"kind": "wavelens-codes"`); `CODES-TEMPLATE.json` is one to copy.
+
+- **Using one:** put the file in the `codes` folder next to the app's settings (Windows: `%APPDATA%\Wavelens\codes\`; Mac and Linux: `~/.config/Wavelens/codes/`) and start the app again.
+- **`departments`:** each has a `name`, and `match`: words that pick it out of a talkgroup's or system's name (`"sheriff"`, `"city pd"`). A word found in the talkgroup's name counts before one found in the system's name, because many departments share one county system.
+- **`ten`**, **`signal`**, **`code`:** the number and the tag it gets (`"10-50": "TRAFFIC STOP"`, `"34": "DOMESTIC"`). An empty tag means "known, and not worth a tag". `ten` also covers a department that says "X-fifty" for 10-50; `signal` is "Signal 34"; `code` is "Code 10".
+- A transmission from a department in a pack is tagged from that department's codes only. One that matches no department gets the common ten-code meanings.
+- Your own `10-NN = TAG` lines in the corrections file (Log tab → Corrections…) still come first.
+
+Say in `notes` where each list comes from and when you checked it. Most published lists are old or unofficial.

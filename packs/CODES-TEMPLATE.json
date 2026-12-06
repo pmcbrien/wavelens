@@ -1,0 +1,41 @@
+{
+ "kind": "wavelens-codes",
+ "format": 1,
+ "name": "Example County",
+ "pack_date": "2026-12-05",
+ "status": "testing",
+ "notes": [
+  "Say where each department's list comes from, and when you checked it."
+ ],
+ "departments": [
+  {
+   "name": "Example County Sheriff",
+   "match": [
+    "example county",
+    "sheriff"
+   ],
+   "ten": {
+    "10-50": "TRAFFIC STOP",
+    "10-24": "OFFICER NEEDS HELP",
+    "10-16": ""
+   },
+   "signal": {
+    "4": "CRASH",
+    "34": "DOMESTIC"
+   }
+  },
+  {
+   "name": "Example City Police",
+   "match": [
+    "city pd"
+   ],
+   "ten": {
+    "10-50": "CRASH"
+   },
+   "code": {
+    "10": "STOLEN VEHICLE",
+    "14": ""
+   }
+  }
+ ]
+}
