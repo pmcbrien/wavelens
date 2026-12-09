@@ -77,6 +77,8 @@ class RepeaterInputTest(unittest.TestCase):
         self.assertFalse(b.is_input({"class": "MO", "mhz": 460.6}))      # the tower's half: the repeater itself
         self.assertFalse(b.is_input({"class": "MO", "mhz": 853.9875}))
         self.assertFalse(b.is_input({"class": "FB2", "mhz": 465.6}))
+        # an Australian pack marks the base's receive frequency outright; the US band plan doesn't apply to it
+        self.assertTrue(b.is_input({"class": "MO", "mhz": 460.6, "input": True}))
         self.assertTrue(b.is_input({"class": "MO"}))                     # an older pack row with no frequency
 
 if __name__ == "__main__":

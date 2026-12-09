@@ -1904,6 +1904,8 @@ OUTPUT_HALVES_MHZ = ((451.0, 454.0), (460.0, 465.0), (769.0, 775.0), (851.0, 869
 def is_input(e: dict) -> bool:
     """FCC station class MO, MO3 … = mobile / portable units; on a repeater pair that is the input side —
     except on the output half of a band with a fixed plan (see OUTPUT_HALVES_MHZ)."""
+    if e.get("input") is True:
+        return True               # the pack knows outright (ACMA: the receive frequency at a base)
     if not str(e.get("class", "")).upper().startswith("MO"):
         return False
     try:
