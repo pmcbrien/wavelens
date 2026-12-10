@@ -825,6 +825,114 @@ def rr_save(name, data):
     return True, f"{safe}: {RR_KINDS[k]}{' (replaced)' if replacing else ''}."
 
 
+# ---- the owner's licence pack (Area → Licence pack file) ------------------------------------------------
+# A file in the bridge's licence-pack format ({"entries": [{"mhz": …, "call": …, "name": …}, …]}): the Australian
+# packs built from the ACMA register, or any pack made with the tools. Stored as area/licences-uploaded.json,
+# which the bridge prefers over the downloaded fcc-local.json (area.inputs_for_bridge).
+MAX_LIC_FILE = 24 * 1024 * 1024
+
+
+def lic_path():
+    return os.path.join(AREA_DIR, "licences-uploaded.json")
+
+
+def lic_check(data):
+    """(pack dict, None) for a usable licence pack, or (None, why not). Entries come back sorted by frequency,
+    which the bridge's lookup relies on."""
+    if not data.strip():
+        return None, "the file is empty."
+    if len(data) > MAX_LIC_FILE:
+        return None, f"larger than {MAX_LIC_FILE // (1024 * 1024)} MB."
+    try:
+        d = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "not a licence pack (it is not JSON). Use the .json file you were sent, unzipped."
+    if not isinstance(d, dict) or not isinstance(d.get("entries"), list):
+        return None, "not a licence pack: it has no list of entries."
+    good = []
+    for e in d["entries"]:
+        if not isinstance(e, dict):
+            continue
+        try:
+            mhz = float(e.get("mhz"))
+        except (TypeError, ValueError):
+            continue
+        if not 0.1 <= mhz <= 100000 or not isinstance(e.get("call", ""), str) or not isinstance(e.get("name", ""), str):
+            continue
+        e["mhz"] = round(mhz, 6)
+        e.setdefault("call", "")
+        e.setdefault("name", "")
+        e.setdefault("service_label", "")
+        e.setdefault("agency", "")
+        good.append(e)
+    if not good:
+        return None, "the pack has no usable frequencies."
+    good.sort(key=lambda e: (e["mhz"], e.get("call", "")))
+    d["entries"] = good
+    return d, None
+
+
+def lic_info():
+    """{entries, licensees, source, area, size, mtime} of the stored pack, or None."""
+    path = lic_path()
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(path, "rb") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    es = d.get("entries") or []
+    a = d.get("area") or {}
+    where = " ".join(str(x) for x in (a.get("country", ""), a.get("postcode", "")) if x)
+    if a.get("radius_km"):
+        where += f" · {a['radius_km']:g} km" if isinstance(a["radius_km"], (int, float)) else ""
+    return {"entries": len(es), "licensees": len({e.get("name") or e.get("call") for e in es}),
+            "source": str(d.get("source") or ""), "area": where.strip(" ·"), "size": st.st_size, "mtime": st.st_mtime}
+
+
+def lic_save(name, data):
+    """Check and store an uploaded licence pack, whole or not at all. Returns (ok, message)."""
+    shown = re.split(r"[\\/]", name or "")[-1][:80] or "(no name)"
+    pack, why = lic_check(data)
+    if pack is None:
+        return False, f"{shown}: {why}"
+    d = rr_dir()                      # makes the area folder too, and refuses a symlinked one
+    d = os.path.dirname(d)
+    if not stat.S_ISDIR(os.lstat(d).st_mode):
+        return False, f"{shown}: the area folder is not a directory."
+    dest = lic_path()
+    if os.path.lexists(dest) and not stat.S_ISREG(os.lstat(dest).st_mode):
+        return False, f"{shown}: something that is not a file is in the way."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".lic-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(pack, f, separators=(",", ":"), ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    n = len(pack["entries"])
+    return True, f"{shown}: {n:,} licensed frequencies loaded."
+
+
+def lic_delete():
+    try:
+        os.unlink(lic_path())
+    except FileNotFoundError:
+        return False, "No licence pack file to remove."
+    except OSError as e:
+        return False, f"Could not remove it: {e.strerror}."
+    return True, "Licence pack file removed."
+
+
 def rr_delete(name):
     """Delete one export by the name the page listed. Returns (ok, message)."""
     if name not in [e["name"] for e in rr_list()]:
@@ -1429,9 +1537,11 @@ def run_diagnostics(deep=False):
     if ntp.strip() == "no":
         checks.append(_check("clock", "Clock", "info", "not synchronised (no network time yet)", "Times in logs may be off until the Pi is online."))
     a = read_json(AREA_FILE) or {}
+    li = lic_info()
     if a.get("country"):
-        checks.append(_check("area", "Area", "ok", f"{a.get('country')} {a.get('postcode') or ''} · {a.get('licences', 0)} licensed frequencies"
-                             + (" · follow me on" if a.get("follow") else "")))
+        n = li["entries"] if li else a.get("licences", 0)
+        checks.append(_check("area", "Area", "ok", f"{a.get('country')} {a.get('postcode') or ''} · {n} licensed frequencies"
+                             + (" (uploaded pack)" if li else "") + (" · follow me on" if a.get("follow") else "")))
     else:
         checks.append(_check("area", "Area", "warn", "no area set: carriers are named by band only", "Set it on the Area page."))
     if not shutil.which("dsd-fme"):
@@ -2566,6 +2676,15 @@ your Wi-Fi and set up, you can turn off what you don't use. This page keeps work
             rr_table = f"<table>{rr_rows}</table>"
         else:
             rr_table = '<p class="mut">None yet.</p>'
+        li = lic_info()
+        if li:
+            lic_card = (f"""<table><tr><td><b>{li['entries']:,} licensed frequencies</b> · {li['licensees']:,} licensees"""
+                        f"""{' · ' + esc(li['area']) if li['area'] else ''}<br><span class="mut">{esc(li['source'][:120])}"""
+                        f""" · uploaded {fmt_ts(li['mtime'])} · in use</span></td>
+<td style="text-align:right"><form method="post" action="/area" onsubmit="return confirm('Remove the licence pack file?')">{csrf_field(sess)}
+<button class="btn sec" name="do" value="lic_delete">Remove</button></form></td></tr></table>""")
+        else:
+            lic_card = '<p class="mut">None uploaded.</p>'
         fcc_path = os.path.join(AREA_DIR, "fcc-local.json")
         try:
             fcc_size = os.path.getsize(fcc_path)
@@ -2590,7 +2709,7 @@ your Wi-Fi and set up, you can turn off what you don't use. This page keeps work
 <tr><th>Area</th><td><b>{esc(where)}</b>{f' <span class="mut">({esc(place)})</span>' if place else ''}</td></tr>
 <tr><th>Position, radius</th><td>{esc(a.get('lat'))}, {esc(a.get('lon'))} · {esc(a.get('radius_km', 50))} km</td></tr>
 <tr><th>Districts in range</th><td>{esc(districts)}</td></tr>
-<tr><th>Licensed frequencies</th><td>{f"<b>{int(a['licences']):,}</b>" if a.get('licences') else '<span class="mut">none: no public licence data for this country yet</span>'}</td></tr>
+<tr><th>Licensed frequencies</th><td>{f"<b>{int(a['licences']):,}</b>" if a.get('licences') else ('<span class="mut">from the uploaded licence pack below</span>' if li else '<span class="mut">none: no public licence data for this country yet — upload a licence pack file below</span>')}</td></tr>
 <tr><th>FCC database</th><td>{fcc_db}</td></tr>
 <tr><th>Data of</th><td>{esc(a.get('data_built') or '—')} <span class="mut">(set {esc(a.get('updated') or '—')})</span></td></tr></table>"""
         else:
@@ -2616,6 +2735,15 @@ and you have travelled out of the middle of the area (about {max(15, int(0.4 * f
 the Scanner re-centres the area on you and swaps in the local licences without restarting, so the phone stays connected.
 At most once every 10 minutes. It needs an internet connection at that moment (phone hotspot or Wi-Fi); without one it keeps
 the area it has and tries again later. {"Set an area first." if not a else ""}</p></div>
+<div class="card"><h2>Licence pack file</h2>
+{lic_card}
+<form method="post" action="/area" enctype="multipart/form-data">{csrf_field(sess)}<input type="hidden" name="do" value="lic_upload">
+<input type="file" name="lic" accept=".json,application/json" required>
+<div class="row"><button class="btn">Upload</button></div></form>
+<p class="note">For a country with no download above (Australia today), or a pack made for you: the <code>.json</code> licence pack
+file you were sent. The Scanner then names what it hears from it — "Queensland Ambulance Service · keying up nearby" — and uses it
+in place of the downloaded records. Uploading another replaces it; setting or refreshing the area leaves it alone. Uploading or
+removing restarts the bridge for a few seconds. The file stays on this Scanner (<code>{esc(lic_path())}</code>).</p></div>
 <div class="card"><h2>Your own RadioReference exports</h2>
 {rr_table}
 <form id="rrform" method="post" action="/area" enctype="multipart/form-data">{csrf_field(sess)}<input type="hidden" name="do" value="rr_upload">
@@ -2631,7 +2759,7 @@ The files stay on this Scanner (<code>{esc(RR_DIR)}</code>) and are never sent a
 
     def post_area(self, sess, form, files, tok):
         do = form.get("do", "")
-        if do in ("rr_upload", "rr_delete"):
+        if do in ("rr_upload", "rr_delete", "lic_upload", "lic_delete"):
             return self.post_area_rr(sess, do, form, files)
         if do == "follow":
             on = form.get("follow") == "1"
@@ -2679,7 +2807,18 @@ The files stay on this Scanner (<code>{esc(RR_DIR)}</code>) and are never sent a
 
     def post_area_rr(self, sess, do, form, files):
         """Upload or delete the owner's RadioReference exports, then restart the bridge so it reads them."""
-        if do == "rr_upload":
+        if do == "lic_upload":
+            sent = [(n, d) for n, d in files.get("lic[]", []) if n]
+            if not sent:
+                self.flash(sess, "Choose the licence pack .json file first.")
+                return self.redirect("/area")
+            try:
+                results = [lic_save(*sent[0])]
+            except OSError as e:
+                results = [(False, f"{sent[0][0]}: could not be saved ({e.strerror or e}).")]
+        elif do == "lic_delete":
+            results = [lic_delete()]
+        elif do == "rr_upload":
             sent = [(n, d) for n, d in files.get("rr[]", []) if n]
             if not sent:
                 self.flash(sess, "Choose one or more .csv files first.")

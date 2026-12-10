@@ -340,6 +340,11 @@ def rr_kind(path: str) -> int:
     return 2 if "County" in head else 1
 
 
+# A licence pack the owner uploaded on the admin page (Area → Licence pack file): an Australian ACMA pack, or any
+# pack in the same format. Kept apart from fcc-local.json, which setting or refreshing the area rewrites or removes.
+UPLOADED_PACK = "licences-uploaded.json"
+
+
 def inputs_for_bridge(area_dir: str = "", area_file: str = "") -> dict:
     """{"fcc": path or "", "rr": [paths], "counties": [names], "area": {...}} from the area folder and file.
     Never raises: a companion with a broken area folder still starts."""
@@ -348,9 +353,12 @@ def inputs_for_bridge(area_dir: str = "", area_file: str = "") -> dict:
         d = area_dir or AREA_DIR
         area = read_area(area_file)
         out["area"] = area
-        fcc = os.path.join(d, "fcc-local.json")
-        if os.path.isfile(fcc) and os.path.getsize(fcc) > 2:
-            out["fcc"] = fcc
+        # the owner's own upload first: they put it there on purpose, for where they are
+        for name in (UPLOADED_PACK, "fcc-local.json"):
+            fcc = os.path.join(d, name)
+            if os.path.isfile(fcc) and os.path.getsize(fcc) > 2:
+                out["fcc"] = fcc
+                break
         ranked = sorted((rr_kind(p), os.path.basename(p).lower(), p) for p in glob.glob(os.path.join(d, "rr", "*.csv")))
         out["rr"] = [p for k, _, p in ranked if k < 9]
         counties = list((area.get("regions") or {}).get(area.get("region", ""), []))
