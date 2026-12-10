@@ -100,6 +100,8 @@ WAVELENS_TRUNK_DECODER=auto
 
 # A radio stuck on USB (on the bus but refusing to enumerate) comes back only when its power is cut. With a
 # powered hub the bridge power-cycles the ports; on bare Pi ports it can't, so after two minutes stuck it reboots
-# the Pi (never in the first ten minutes after a boot, at most once every six hours). 0 turns the reboot off;
-# then the phone says to unplug the radio and plug it back in.
+# the Pi (never in the first ten minutes after a boot, at most once every six hours). Right after power-on (a car
+# start, where the supply sags while the engine cranks) a radio that didn't come up gets its USB controller reset,
+# then one reboot if that didn't help; the boot after that reboot never reboots again, and after two that didn't
+# help it waits for a replug. 0 turns both reboots off; then the phone says to unplug the radio and plug it back in.
 WAVELENS_USB_REBOOT=1

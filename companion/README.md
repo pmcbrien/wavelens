@@ -550,7 +550,9 @@ The phone keeps RSSI history, so repeats are useful; floods are not.
 {"c":"net","v":"join","ssid":"…","psk":"…","hidden":false,"backup":false}   // join it (psk "" = open). First a
                                      // {"t":"net","busy":"join","msg"} line, then within a minute {"t":"net",…,
                                      // "ok":bool,"msg"} in plain words. The password is never logged or sent back.
-                                     // One request at a time. Off with WAVELENS_WIFI_SETUP=0. "backup":true (cap
+                                     // One request at a time. Off with WAVELENS_WIFI_SETUP=0. Pi 2026.12.4+:
+                                     // scan / join / forget / reorder only in the first 15 min after start or
+                                     // while off Wi-Fi (else ok:false and a plain-words msg); =always lifts it. "backup":true (cap
                                      // "netsaved") saves it below every other network, e.g. a phone hotspot; any
                                      // other join becomes the most preferred. This is the one command that may not
                                      // fit a write: the bridge joins pieces until the newline.

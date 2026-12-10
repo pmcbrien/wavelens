@@ -1244,7 +1244,8 @@ def hello() -> None:
     if PACK_PROBLEMS and not state.get("problems_said"):     # once per start, when a phone is there to read it
         state["problems_said"] = True
         emit({"t": "status", "msg": "left out at start: " + "; ".join(PACK_PROBLEMS), "band": state["band"], "mode": state["mode"]})
-    if hw["line"] != state.get("hw_line"):          # hello repeats every 15 s (the app's ping): say it when it changes
+    say, state["hw_pending"] = hw_line_say(state.get("hw_line"), hw["line"], state.get("hw_pending"), time.time())
+    if say:                                         # hello repeats every 15 s (the app's ping): say it when it changes
         state["hw_line"] = hw["line"]
         print(f"bridge: hardware: {hw['line']}", file=sys.stderr)
         if hw["missing"]:
@@ -4449,7 +4450,8 @@ def cc_hunt(first: list) -> None:
             probe = []
         if probe and not cancelled():
             # Bands no sweep covers: probe them with rtl_power. This takes the dongle from listening for a
-            # few seconds per band.
+            # few seconds per band. "probing" keeps a decoder restart off the dongle meanwhile (hunt_probe_wait).
+            HUNT["probing"] = ("hunt", my_gen)
             free_dongle(LISTEN["dev"])
         else:
             probe = []
@@ -4502,6 +4504,8 @@ def cc_hunt(first: list) -> None:
         print("bridge: control-channel hunt: " + (", ".join(f"{m:.4f} (+{l:.0f} dB)" for m, l in found[:CC_MAX_TRIES]) or "nothing steady"),
               file=sys.stderr)
     finally:
+        if HUNT.get("probing") == ("hunt", my_gen):
+            HUNT["probing"] = None
         if HUNT["gen"] == my_gen:
             HUNT["on"], HUNT["sweeping"] = False, False
     if cancelled():
@@ -5551,7 +5555,47 @@ def op25_poll(proc, gen: int) -> None:
             proc.voice_mhz = freq / 1e6 if freq > 1e6 else freq
 
 
-def start_op25(mhz: float, mode: str, gen: int, blocked: tuple, held: int = 0):
+HW_FLICKER_S = 60.0
+
+
+def hw_line_say(said: "str | None", line: str, pending, now: float):
+    """(log the hardware line now?, what is waiting). A dongle that sweeps shows as "free" for a few seconds
+    between one sweep and the next; that used to be logged twice a minute. A change of that kind alone is said
+    only once it has lasted HW_FLICKER_S; any other change (a radio gone, a new job) is said at once."""
+    if line == said:
+        return False, None
+    plain = lambda t: re.sub(r": (?:free|sweep)\b", ": idle", t or "")
+    if said is None or plain(line) != plain(said):
+        return True, None
+    if pending and pending[0] == line:
+        return (now - pending[1] >= HW_FLICKER_S), pending
+    return False, (line, now)
+
+
+HUNT_PROBE_WAIT_S = 45.0
+
+
+def hunt_probe_wait(gen: int, sleep=time.sleep, clock=time.time) -> float:
+    """Wait while the control-channel search measures a band on the listening dongle (up to HUNT_PROBE_WAIT_S,
+    or until this listen is replaced). Seconds waited. A decoder started in that window found the dongle busy,
+    the listener then stopped "whatever has it", which was the measurement, and the cut-short measurement read
+    as an empty band: the scanner left a working 800 MHz system for 90 s (bench Pi, 5 Dec 2026)."""
+    t0 = clock()
+    while HUNT.get("probing") and LISTEN["gen"] == gen and clock() - t0 < HUNT_PROBE_WAIT_S:
+        sleep(0.5)
+    return clock() - t0
+
+
+DONGLE_BUSY_RE = re.compile(r"(?i)usb_claim_interface|device or resource busy|error -6\b")
+OP25_BUSY_TRIES = 3            # starts refused because the dongle is still held, before that counts as a failure
+
+
+def dongle_busy(lines) -> bool:
+    """A radio tool's last lines say the dongle was still open in another program (usb_claim_interface -6)."""
+    return any(DONGLE_BUSY_RE.search(ln or "") for ln in lines)
+
+
+def start_op25(mhz: float, mode: str, gen: int, blocked: tuple, held: int = 0, busy_tries: int = 0):
     """OP25's rx.py on the listening dongle, following the system on this control channel. The process (with
     the same fields start_tool gives dsd-fme), or None when it does not come up (the caller uses dsd-fme)."""
     try:
@@ -5560,6 +5604,8 @@ def start_op25(mhz: float, mode: str, gen: int, blocked: tuple, held: int = 0):
         print(f"bridge: listen: APCO25 decoder files not written ({e}); using dsd-fme", file=sys.stderr)
         return None
     dev = LISTEN["dev"] or "0"
+    if hunt_probe_wait(gen) and LISTEN["gen"] != gen:
+        return None
     argv = ["python3", "rx.py", "--args", f"rtl={dev}", "-S", "960000", "-q", str(int(LISTEN["ppm"] or 0))]
     if LISTEN["gain"]:
         argv += ["-N", f"LNA:{int(LISTEN['gain'])}"]
@@ -5600,6 +5646,16 @@ def start_op25(mhz: float, mode: str, gen: int, blocked: tuple, held: int = 0):
     stop_tools([p])
     if LISTEN["gen"] != gen:
         return None
+    if dongle_busy(p.err_log) and busy_tries < OP25_BUSY_TRIES:
+        # The tool that had the dongle a moment ago (the control-channel search's rtl_power, the last decoder)
+        # has been told to stop and has not let go yet. That is a wait, not a decoder that will not start:
+        # it used to drop to dsd-fme and count towards the 10-minute bench (bench Pi, 5 Dec 2026).
+        if hunt_probe_wait(gen) < 0.5 and busy_tries == 1:
+            free_dongle(dev)                 # not the search's measurement: something else is sitting on it
+        time.sleep(1.5)
+        if LISTEN["gen"] != gen:
+            return None
+        return start_op25(mhz, mode, gen, blocked, held, busy_tries + 1)
     OP25["fails"] += 1
     OP25["fell_back"] = True
     if OP25["fails"] >= 3:
@@ -5712,7 +5768,7 @@ def start_tool(cmd: str, gen: int, attempts: int = 12, **kw):
             return p
         time.sleep(0.1)
         LISTEN["why"] = " | ".join(p.err_tail)
-        if attempt == 1 and re.search(r"(?i)usb_claim_interface|busy|-6\b", LISTEN["why"]):
+        if attempt == 1 and re.search(r"(?i)usb_claim_interface|busy|-6\b", LISTEN["why"]) and hunt_probe_wait(gen) < 0.5:
             # Twice refused: the sweep's rtl_power is sitting on the dongle past its SIGTERM. Take it.
             print(f"bridge: listen: {LISTEN['dev'] or 'dongle'} still held; stopping whatever has it", file=sys.stderr)
             free_dongle(LISTEN["dev"])
@@ -6860,6 +6916,24 @@ def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, 
     return True
 
 
+def usb_boot_recovery() -> None:
+    """Right after power-on only: a dongle the kernel gave up on while the Pi booted (a car start: the supply
+    sags while the engine cranks) is brought back by resetting its USB controller, else by one reboot. Until
+    2026.12.8 it took a manual reboot: the rescue above only knows dongles it saw, and its reboot waits ten
+    minutes after a boot. hotplug_watch gives a dongle that comes back its role, as for a replug."""
+    try:
+        out = radio_power.BootRecovery(POWER, {
+            "log": lambda s: print("bridge: " + s, file=sys.stderr),
+            "notify": lambda s: emit({"t": "status", "msg": s, "band": state["band"], "mode": state["mode"]}),
+            "known": usb_known_radios,
+            "updating": update_running,
+        }).run()
+        if out not in ("late", "all here"):
+            print(f"bridge: usb: power-on check: {out}", file=sys.stderr)
+    except Exception as e:                             # never take the bridge down over this
+        print(f"bridge: usb: power-on check failed: {e}", file=sys.stderr)
+
+
 def hotplug_watch() -> None:
     """Every 10 s: what radios are on the bus now versus a moment ago. A dongle that appears when nothing
     is listening becomes the listening/sweep dongle; a HackRF that appears starts sweeping; something that
@@ -7967,6 +8041,8 @@ def main() -> None:
         RESCUE.remember(radio_power.rtl_ports(), time.time())
     threading.Thread(target=hotplug_watch, daemon=True).start()
     threading.Thread(target=power_watch, name="power-watch", daemon=True).start()
+    if radio_power is not None:
+        threading.Thread(target=usb_boot_recovery, name="usb-boot", daemon=True).start()
     if not a.no_spotters:
         globals()["HUB"] = spotters.Hub(emit, lambda s: print("bridge: " + s, file=sys.stderr))
         CAPS.append("df")                      # direction finding with its USB Spotters: "brg" on hits, {"c":"df"}

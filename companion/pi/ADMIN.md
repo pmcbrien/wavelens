@@ -111,6 +111,7 @@ and restarting, a red box says what's wrong and offers the fix:
 | *This version of the scanner software doesn't run on this Pi.* | **Put the previous version back**, or **Install the latest update** if there's no previous version. |
 | *Some of the scanner software's files are missing.* | **Install the latest update** — it reinstalls everything and checks the result. |
 | *A radio dongle isn't answering.* | Unplug each USB radio, wait five seconds, plug it back in. It's picked up within ten seconds. |
+| *After starting the car, a radio is missing until I reboot.* | The supply dips while the engine cranks and the dongle fails to come up. Since 2026.12.9.4 the Pi fixes this itself within about a minute of starting: it resets the USB controller, and reboots once if that doesn't help. If it keeps happening, power the Pi from a 5 V 5 A supply (or a hardwired 12 V to 5 V converter) on a circuit that stays live while cranking, or put the dongles on a powered USB hub. |
 | *The Pi's Bluetooth isn't working.* | **Reboot**. If it's the same afterwards, power the Pi off for ten seconds. |
 | *The scanner software keeps stopping and restarting.* | **Restart the scanner**; if it stops again, **Put the previous version back**. |
 
@@ -142,6 +143,10 @@ admin page is. *Other network…* is for a network that hides its name.
   in range. Tick *Use only as a backup* when joining a phone hotspot: the Pi uses it only when no other saved
   network is in range, and goes back to yours within about a minute of it coming back. On older Pi software,
   forget networks on this page's **Wi-Fi** tab instead.
+- Since Pi software 2026.12.4 the app can change Wi-Fi (scan, join, forget, reorder) only in the first 15 minutes
+  after the Scanner starts, or while it isn't on Wi-Fi. Otherwise the app says so: unplug the Scanner for a moment
+  and try again, or use this page. `WAVELENS_WIFI_SETUP=always` in `/etc/default/wavelens-bridge` restores the old
+  behaviour.
 - The Bluetooth link to a Scanner is not paired or encrypted, so do this at home, not in a public place.
   Anyone in Bluetooth range who connects to the Pi could use it too; to switch it off once the Pi is set up,
   turn off **Wi-Fi set-up from the app** on the **Settings** page (*Bluetooth and remote access*).

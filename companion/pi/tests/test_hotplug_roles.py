@@ -306,3 +306,59 @@ class FlappingDongle(unittest.TestCase):
         b = self.b
         hold, level = b.flap_hold([0.0, 10.0, 20.0, 5000.0], 5000.0, 3)
         self.assertEqual((hold, level), (0.0, 0))
+
+
+class DecoderRestartRace(unittest.TestCase):
+    """5 Dec 2026, bench Pi: a decoder restart met the control-channel search's measurement on the same dongle."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.b = load_bridge()
+
+    def test_busy_dongle_is_recognised(self):
+        b = self.b
+        self.assertTrue(b.dongle_busy(["Using device #1 Example SDR SN: 00000001", "usb_claim_interface error -6"]))
+        self.assertTrue(b.dongle_busy(["Device or resource busy"]))
+        self.assertFalse(b.dongle_busy(["AttributeError: 'NoneType' object has no attribute 'get_gain_names'"]))
+        self.assertFalse(b.dongle_busy([]))
+
+    def test_decoder_waits_out_the_search_measurement(self):
+        b = self.b
+        gen = b.LISTEN["gen"]
+        t = {"now": 100.0, "sleeps": 0}
+
+        def sleep(s):
+            t["now"] += s
+            t["sleeps"] += 1
+            if t["sleeps"] == 6:
+                b.HUNT["probing"] = None             # the measurement finished
+        b.HUNT["probing"] = ("hunt", 0)
+        try:
+            self.assertAlmostEqual(b.hunt_probe_wait(gen, sleep, lambda: t["now"]), 3.0)
+            self.assertEqual(b.hunt_probe_wait(gen, sleep, lambda: t["now"]), 0.0)      # nothing to wait for
+            b.HUNT["probing"] = ("hunt", 0)                                              # one that never ends
+            t["sleeps"] = 100
+            self.assertGreaterEqual(b.hunt_probe_wait(gen, sleep, lambda: t["now"]), b.HUNT_PROBE_WAIT_S)
+        finally:
+            b.HUNT["probing"] = None
+
+    def test_sweep_free_flicker_is_not_logged(self):
+        b = self.b
+        a = "2 RTL-SDR (00000001: listen, 00000002: sweep) · no HackRF"
+        f = "2 RTL-SDR (00000001: listen, 00000002: free) · no HackRF"
+        self.assertEqual(b.hw_line_say(None, a, None, 0.0), (True, None))        # the first line is always said
+        self.assertEqual(b.hw_line_say(a, a, None, 15.0), (False, None))
+        say, pend = b.hw_line_say(a, f, None, 30.0)                              # between two sweeps
+        self.assertFalse(say)
+        self.assertEqual(b.hw_line_say(a, a, pend, 45.0), (False, None))         # sweeping again: nothing said
+        say, pend = b.hw_line_say(a, f, None, 60.0)
+        self.assertFalse(b.hw_line_say(a, f, pend, 75.0)[0])
+        self.assertTrue(b.hw_line_say(a, f, pend, 121.0)[0])                     # free for a minute: that is news
+
+    def test_a_real_hardware_change_is_logged_at_once(self):
+        b = self.b
+        a = "2 RTL-SDR (00000001: listen, 00000002: sweep) · no HackRF"
+        gone = "1 RTL-SDR (00000001: listen) · no HackRF"
+        role = "2 RTL-SDR (00000001: listen, 00000002: sensors) · no HackRF"
+        self.assertTrue(b.hw_line_say(a, gone, None, 10.0)[0])
+        self.assertTrue(b.hw_line_say(a, role, None, 10.0)[0])

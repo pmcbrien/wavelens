@@ -12,6 +12,10 @@ gives up, and only a replug brought it back. This module is the bridge's answer,
   PortRescue  a dongle that left the bus is brought back the ways a Pi 5 can actually do it: re-link its
               port, then reset its USB controller when no working dongle shares it, then a hub power
               cycle where a hub can switch power. Backs off, waits for good power, never gives up.
+  BootRecovery  a dongle that failed to come up at power-on (a car start: the supply sags while it cranks)
+              is never seen by PortRescue and the bridge's reboot waits ten minutes after a boot. Right
+              after a cold start, when a known dongle is missing and the kernel logged its port failing,
+              reset that USB controller, and if that doesn't bring it back, reboot once.
 
 Backoff keeps a tool that fails at once (its dongle gone) from being restarted every second for hours.
 Everything here takes its file and command access through small callables so the tests run anywhere.
@@ -420,6 +424,206 @@ class PortRescue:
         self.run(["uhubctl", "-l", hub, "-p", num, "-a", "on"], 6.0)
         self.log(f"usb: {_who(sn)} stuck on {port}: power-cycled hub {hub} port {num}")
         return f"cycle {hub}.{num}"
+
+
+# ---------------------------------------------------------------- right after power-on
+
+# What the kernel logs while a port has a device on it that will not enumerate (Pi 5): "usb 1-2: device not
+# accepting address 7, error -71", "usb 3-2: device descriptor read/64, error -110", "usb usb1-port2: Cannot
+# enable. Maybe the USB cable is bad?", "usb usb1-port2: unable to enumerate USB device". An empty port logs none.
+ENUM_FAIL = re.compile(
+    r"usb (\d+-[\d.]+): (?:device not accepting address|device descriptor read|Device not responding)"
+    r"|usb usb(\d+)-port([\d.]+): (?:Cannot enable|unable to enumerate|attempt power cycle)"
+    r"|usb (\d+-[\d.]+)-port([\d.]+): (?:Cannot enable|unable to enumerate|attempt power cycle)")
+
+
+def enum_failed_ports(klog: str, min_lines: int = 2) -> "list[str]":
+    """Device paths ("1-2", "1-1.3") the kernel failed to enumerate at least min_lines times in klog."""
+    counts: "dict[str, int]" = {}
+    for line in klog.splitlines():
+        m = ENUM_FAIL.search(line)
+        if not m:
+            continue
+        if m.group(1):
+            port = m.group(1)
+        elif m.group(2):
+            port = f"{m.group(2)}-{m.group(3)}"
+        else:
+            port = f"{m.group(4)}.{m.group(5)}"
+        counts[port] = counts.get(port, 0) + 1
+    return sorted(p for p, n in counts.items() if n >= min_lines)
+
+
+class BootRecovery:
+    """Once, right after the Pi powers on. A dongle that the kernel failed to enumerate during boot (in a car the
+    12 V supply sags while the engine cranks, and a Pi 5 on a supply that can't prove 5 A gives all its USB ports
+    600 mA between them) stays off the bus: the kernel gives up on the port and logs nothing more, PortRescue
+    never saw the dongle, and the bridge's reboot waits ten minutes after a boot so it can't loop. Until now only
+    a manual reboot brought it back.
+
+    run(): if a dongle this Pi has had (known(), kept on disk) is missing and the kernel logged a port failing to
+    enumerate this boot (an unplugged dongle logs nothing, so one taken out on purpose never triggers this):
+      1. wait for the supply to be steady (up to a minute),
+      2. reset the USB controller(s) those ports are on (driver unbind / bind: the same re-enumeration a
+         reboot does, a few seconds, and nothing has started streaming yet), then let the bus settle,
+      3. still missing: reboot once. The boot that reboot leads to never reboots again (STAMP's "pending"), and
+         after FAILS_MAX recovery reboots in a row that didn't help (the dongle or its port is dead) it only says
+         to replug, until every known dongle is seen again. Never during an update; never with
+         WAVELENS_USB_REBOOT=0.
+    io: read, write, run, sleep, clock, realpath, log, notify, reboot, uptime, updating, env, ports, known, wall."""
+
+    BOOT_WINDOW_S = 300.0      # only within five minutes of power-on: a bridge restarted later is not a cold start
+    POWER_WAIT_S = 60.0
+    REBOOT_GAP_S = 1800.0      # a recovery reboot's "pending" mark counts for the boot within this long after it
+    FAILS_MAX = 2              # recovery reboots in a row that didn't bring the dongle back: stop rebooting for it
+    STAMP = "/var/lib/wavelens/usb-boot-recovery.json"
+
+    def __init__(self, power: "Power | None" = None, io: "dict | None" = None,
+                 root: str = "/sys/bus/usb/devices", stamp: "str | None" = None):
+        io = io or {}
+        self.power, self.root = power, root
+        self.stamp = stamp or self.STAMP
+        self.read = io.get("read", _read)
+        self.write = io.get("write", _write)
+        self.run_cmd = io.get("run", _run)
+        self.sleep = io.get("sleep", time.sleep)
+        self.clock = io.get("clock", time.monotonic)
+        self.wall = io.get("wall", time.time)
+        self.realpath = io.get("realpath", os.path.realpath)
+        self.log = io.get("log", lambda s: None)
+        self.notify = io.get("notify", lambda s: None)
+        self.reboot = io.get("reboot", lambda: subprocess.Popen(["systemctl", "reboot"], start_new_session=True))
+        self.uptime = io.get("uptime", _uptime)
+        self.updating = io.get("updating", lambda: False)
+        self.env = io.get("env", os.environ.get)
+        self.ports = io.get("ports", lambda: rtl_ports(self.root, self.read))
+        self.known = io.get("known", lambda present: set(present))
+
+    # -- the stamp: {"at": wall time of the last recovery reboot, "pending": that reboot's boot hasn't looked yet,
+    #    "fails": recovery reboots in a row that didn't help, "missing": the dongles they were for}
+    def _stamp(self) -> dict:
+        import json
+        try:
+            with open(self.stamp) as f:
+                d = json.load(f)
+            return {"at": float(d.get("at", 0)), "pending": bool(d.get("pending", False)),
+                    "fails": int(d.get("fails", 0)), "missing": [str(x) for x in d.get("missing", [])]}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {"at": 0.0, "pending": False, "fails": 0, "missing": []}
+
+    def _save(self, **kw) -> bool:
+        import json
+        d = self._stamp()
+        d.update(kw)
+        try:
+            os.makedirs(os.path.dirname(self.stamp), exist_ok=True)
+            tmp = self.stamp + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, self.stamp)
+            return True
+        except OSError:
+            return False
+
+    def _missing(self) -> "tuple[dict, set]":
+        present = self.ports()
+        return present, set(self.known(set(present))) - set(present)
+
+    def run(self) -> str:
+        """Returns what happened: "late", "all here", "no USB errors", "recovered", "rebooting" or "held: <why>"."""
+        up = self.uptime()
+        if up is None or up > self.BOOT_WINDOW_S:
+            return "late"
+        st = self._stamp()
+        wall = self.wall()
+        # this boot is the recovery reboot's (and the Pi wasn't left off for a long time in between)
+        after_reboot = st["pending"] and 0 <= wall - st["at"] < self.REBOOT_GAP_S
+        present, missing = self._missing()
+        if not missing:
+            if st["pending"] or st["fails"] or st["missing"]:
+                self._save(pending=False, fails=0, missing=[])    # every dongle is here: start counting afresh
+            return "all here"
+        klog = self.run_cmd(["journalctl", "-k", "-b", "-o", "cat", "--no-pager"], 10.0) or ""
+        on = set(present.values())
+        failing = [p for p in enum_failed_ports(klog) if p not in on]
+        failing += [p for p in stuck_ports(self.root, self.read) if p not in failing and p not in on]
+        if not failing:
+            if st["pending"]:
+                self._save(pending=False)
+            self.log(f"usb: at power-on RTL-SDR {', '.join(sorted(missing))} is not on USB and no port failed to "
+                     "come up: it isn't plugged in, so nothing to do")
+            return "no USB errors"
+        self.log(f"usb: at power-on RTL-SDR {', '.join(sorted(missing))} didn't come up (the kernel gave up on USB "
+                 f"port {', '.join(failing)}); resetting the USB controller to bring it back")
+        # 1. a steady supply first: a reset during the dip just fails again (power_watch keeps Power current)
+        t0 = self.clock()
+        while self.power is not None and not self.power.ok_for(5.0, self.wall()) and self.clock() - t0 < self.POWER_WAIT_S:
+            self.sleep(1.0)
+        if self.power is not None and self.power.low(self.wall()):
+            self.log("usb: the supply is still under-voltage; trying anyway")
+        # 2. reset each controller a failing port is on (a Pi 5 has two: ports 1-x and 3-x)
+        done = []
+        for port in failing:
+            ctrl = controller_of(port, self.root, self.realpath)
+            if not ctrl or ctrl in done:
+                continue
+            drv = self.realpath(ctrl + "/driver")
+            name = os.path.basename(ctrl)
+            if drv and self.write(drv + "/unbind", name):
+                self.sleep(2.0)
+                self.write(drv + "/bind", name)
+                done.append(ctrl)
+                self.log(f"usb: reset USB controller {name}")
+        if done:
+            settle(self.ports, quiet_s=4.0, timeout_s=20.0, sleep=self.sleep, clock=self.clock)
+            present, still = self._missing()
+            if not still:
+                self.log(f"usb: RTL-SDR {', '.join(sorted(missing))} is back after the controller reset")
+                if st["pending"] or st["fails"] or st["missing"]:
+                    self._save(pending=False, fails=0, missing=[])
+                return "recovered"
+            missing = still
+        # 3. the reboot, once
+        replug = ("A radio didn't come up when the Pi started. Unplug it and plug it back in, or power the Pi off "
+                  "and on. In a car, a 5 V 5 A supply or a powered USB hub stops this happening")
+
+        def hold(why: str) -> str:
+            self.log(f"usb: RTL-SDR {', '.join(sorted(missing))} still missing after power-on; not rebooting: {why}")
+            self.notify(replug)
+            return "held: " + why
+        if after_reboot:
+            self._save(pending=False, fails=st["fails"] + 1, missing=sorted(missing))
+            return hold("this start was already the reboot for it")
+        if st["pending"]:
+            self._save(pending=False)
+        if (self.env("WAVELENS_USB_REBOOT", "1") or "1").strip() == "0":
+            return hold("WAVELENS_USB_REBOOT=0")
+        if st["fails"] >= self.FAILS_MAX and set(st["missing"]) & missing:
+            return hold(f"{st['fails']} reboots in a row didn't bring it back; it needs a replug or a new dongle")
+        if self.updating():
+            return hold("an update is being installed")
+        if not self._save(at=wall, pending=True, missing=sorted(missing)):
+            return hold("can't record the reboot")
+        self.log(f"usb: RTL-SDR {', '.join(sorted(missing))} still missing after the controller reset; rebooting the "
+                 "Pi once to bring it back")
+        try:
+            os.sync()
+        except (OSError, AttributeError):
+            pass
+        try:
+            self.reboot()
+        except (OSError, subprocess.SubprocessError) as e:
+            self._save(pending=False, at=st["at"])
+            return hold(f"couldn't start the reboot ({e})")
+        return "rebooting"
+
+
+def _uptime() -> "float | None":
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 # ---------------------------------------------------------------- small IO helpers

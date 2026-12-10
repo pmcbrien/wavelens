@@ -324,3 +324,125 @@ class RescueTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BootRecoveryTest(unittest.TestCase):
+    """A car start: the supply sags while the engine cranks and a dongle fails to enumerate at power-on."""
+
+    KLOG = ("usb 3-1: new high-speed USB device number 2 using xhci-hcd\n"
+            "usb usb3-port1: Cannot enable. Maybe the USB cable is bad?\n" * 4)
+
+    def setUp(self):
+        self.fs = FakeSys()
+        self.fs.unplug("3-1", "not attached")            # 28984051 never came up
+        self.t = {"now": 1000.0}
+        self.logs, self.told, self.reboots = [], [], []
+        self.stamp = os.path.join(tempfile.mkdtemp(), "usb-boot-recovery.json")
+        self.comes_back = True
+        self.uptime, self.env, self.updating = 40.0, {}, False
+        self.klog = self.KLOG
+
+    def write(self, path, value):
+        self.fs.writes.append((path.replace(self.fs.dir, ""), value))
+        if path.endswith("/bind") and self.comes_back:   # the reset brings the dongle back
+            self.fs.plug("3-1", "28984051")
+        return True
+
+    def sleep(self, s):
+        self.t["now"] += s
+
+    def rec(self, power=None):
+        io = {"read": self.fs.read, "write": self.write, "run": lambda a, t: self.klog, "sleep": self.sleep,
+              "clock": lambda: self.t["now"], "wall": lambda: self.t["now"] + 1.7e9, "realpath": os.path.realpath,
+              "log": self.logs.append, "notify": self.told.append, "reboot": lambda: self.reboots.append(1),
+              "uptime": lambda: self.uptime, "updating": lambda: self.updating,
+              "env": lambda k, d=None: self.env.get(k, d),
+              "known": lambda present: set(present) | {"47126640", "28984051"}}
+        return rp.BootRecovery(power, io, root=self.fs.root, stamp=self.stamp)
+
+    def resets(self):
+        return [w for w in self.fs.writes if w[0].endswith(("/unbind", "/bind"))]
+
+    def test_controller_reset_brings_it_back(self):
+        self.assertEqual(self.rec().run(), "recovered")
+        self.assertEqual(self.resets(), [("/platform/driver/unbind", "xhci-hcd.1"), ("/platform/driver/bind", "xhci-hcd.1")])
+        self.assertEqual(self.reboots, [])
+        self.assertTrue(any("back after the controller reset" in s for s in self.logs))
+
+    def test_reboots_once_then_never_loops(self):
+        self.comes_back = False
+        self.assertEqual(self.rec().run(), "rebooting")
+        self.assertEqual(len(self.reboots), 1)
+        self.t["now"] += 60                               # the boot the reboot leads to: still missing
+        self.assertEqual(self.rec().run(), "held: this start was already the reboot for it")
+        self.assertEqual(len(self.reboots), 1)
+        self.assertTrue(self.told and "Unplug it" in self.told[-1])
+
+    def test_stops_rebooting_for_a_dead_dongle(self):
+        self.comes_back = False
+        for _ in range(2):                                # two car starts a few hours apart, neither reboot helped
+            self.assertEqual(self.rec().run(), "rebooting")
+            self.t["now"] += 60
+            self.rec().run()
+            self.t["now"] += 4 * 3600
+        out = self.rec().run()
+        self.assertTrue(out.startswith("held: 2 reboots in a row"), out)
+        self.assertEqual(len(self.reboots), 2)
+        self.fs.plug("3-1", "28984051")                   # replugged: counting starts afresh
+        self.assertEqual(self.rec().run(), "all here")
+        self.fs.unplug("3-1", "not attached")
+        self.assertEqual(self.rec().run(), "rebooting")
+
+    def test_a_good_recovery_reboot_does_not_block_the_next_start(self):
+        self.comes_back = False
+        self.assertEqual(self.rec().run(), "rebooting")
+        self.fs.plug("3-1", "28984051")                   # the reboot worked
+        self.t["now"] += 60
+        self.assertEqual(self.rec().run(), "all here")
+        self.fs.unplug("3-1", "not attached")             # a quick stop and start ten minutes later: same again
+        self.t["now"] += 600
+        self.assertEqual(self.rec().run(), "rebooting")
+
+    def test_unplugged_on_purpose_does_nothing(self):
+        self.klog = "usb 1-1: new high-speed USB device number 2 using xhci-hcd\n"
+        self.assertEqual(self.rec().run(), "no USB errors")
+        self.assertEqual(self.resets(), [])
+        self.assertEqual(self.reboots, [])
+
+    def test_only_right_after_power_on(self):
+        self.uptime = 900.0                               # the bridge restarted later (an update): not a cold start
+        self.assertEqual(self.rec().run(), "late")
+        self.assertEqual(self.fs.writes, [])
+
+    def test_all_here(self):
+        self.fs.plug("3-1", "28984051")
+        self.assertEqual(self.rec().run(), "all here")
+
+    def test_reboot_can_be_turned_off_and_waits_for_updates(self):
+        self.comes_back = False
+        self.env["WAVELENS_USB_REBOOT"] = "0"
+        self.assertEqual(self.rec().run(), "held: WAVELENS_USB_REBOOT=0")
+        self.env.clear()
+        self.updating = True
+        self.assertEqual(self.rec().run(), "held: an update is being installed")
+        self.assertEqual(self.reboots, [])
+        self.assertEqual(len(self.resets()), 4)           # the controller reset was still tried each time
+
+    def test_waits_for_steady_power(self):
+        class P:
+            def __init__(s, until): s.until = until
+            def ok_for(s, secs, now=None): return now >= s.until
+            def low(s, now=None): return now < s.until
+        wall0 = self.t["now"] + 1.7e9
+        self.assertEqual(self.rec(P(wall0 + 12)).run(), "recovered")
+        self.assertGreaterEqual(self.t["now"] + 1.7e9, wall0 + 12)    # it slept until the supply was steady
+
+    def test_enum_failed_ports(self):
+        klog = ("usb 1-2: device not accepting address 7, error -71\n"
+                "usb 1-2: device descriptor read/64, error -110\n"
+                "usb usb3-port2: Cannot enable. Maybe the USB cable is bad?\n"
+                "usb usb3-port2: unable to enumerate USB device\n"
+                "usb 1-1-port3: Cannot enable. Maybe the USB cable is bad?\n"
+                "usb 1-1-port3: attempt power cycle\n"
+                "usb 3-1: device not accepting address 9, error -71\n")      # once only: a blip, not a failure
+        self.assertEqual(rp.enum_failed_ports(klog), ["1-1.3", "1-2", "3-2"])
