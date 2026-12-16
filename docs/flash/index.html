@@ -19,6 +19,12 @@
   .nope { color: #f2b705; }
   code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 14px; background: #1b1f24; padding: 1px 5px; border-radius: 4px; }
   ol li { margin: 4px 0; }
+  .hero { display: flex; gap: 18px; align-items: center; margin: 18px 0; }
+  .hero img { width: 180px; height: 180px; border-radius: 12px; flex: none; object-fit: cover; }
+  .hero p { margin: 0; }
+  .diagram { width: 100%; height: auto; display: block; margin: 0 0 14px; }
+  .tip { border-left: 3px solid #f2b705; background: #1b1f24; padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 14px 0; color: #e8ebf0; }
+  @media (max-width: 520px) { .hero { flex-direction: column; align-items: flex-start; } }
 </style>
 <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
 </head>
@@ -28,13 +34,53 @@
   <p class="fw">Current firmware: <strong id="fwver"><a href="VERSION">see VERSION</a></strong></p>
   <p class="ver">Installs the current Spotter firmware onto an ESP32 over USB, from this page. Works in Chrome and Edge on Windows, macOS, Linux and ChromeOS. Phones can't do this (no Web Serial): on Android, update from inside the Wavelens app instead — <em>More → Companion radio → Update firmware</em>, over Bluetooth.</p>
 
+  <div class="hero">
+    <img src="spotter.webp" width="180" height="180" alt="A Wavelens Spotter: a small black box with the Wavelens logo and a thin flat antenna on a lead">
+    <p>This is the Spotter. Plug it into a computer with a USB data cable, then press the install button below.</p>
+  </div>
+
   <div class="box">
+    <svg class="diagram" viewBox="0 0 640 230" role="img" aria-labelledby="dg-t dg-d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+      <title id="dg-t">How to connect the Spotter</title>
+      <desc id="dg-d">The Spotter connects with a USB data cable to a USB port on the computer. If the port doesn't show up or the install fails, unplug the cable and plug it into the computer's other USB port, then try again.</desc>
+      <!-- Spotter -->
+      <path d="M92 52 C 80 30, 60 22, 40 18" stroke="#8c96a3" stroke-width="2" fill="none"/>
+      <rect x="18" y="10" width="38" height="12" rx="2" fill="#2a2f36" stroke="#5b6470"/>
+      <rect x="62" y="50" width="84" height="122" rx="10" fill="#0b0d10" stroke="#3a414a" stroke-width="2"/>
+      <circle cx="104" cy="96" r="15" fill="none" stroke="#f2b705" stroke-width="3"/>
+      <circle cx="104" cy="96" r="3.5" fill="#e0483e"/>
+      <text x="104" y="132" text-anchor="middle" font-size="12" font-weight="700" fill="#e8ebf0">Wavelens</text>
+      <text x="104" y="146" text-anchor="middle" font-size="8" letter-spacing="2" fill="#f2b705">SPOTTER</text>
+      <rect x="94" y="170" width="20" height="8" rx="2" fill="#5b6470"/>
+      <text x="104" y="212" text-anchor="middle" font-size="13" fill="#c9cfd8">Spotter</text>
+      <!-- cable to port 1 -->
+      <path d="M104 178 C 104 214, 300 214, 300 150 L 300 118 L 438 118" stroke="#f2b705" stroke-width="4" fill="none" stroke-linecap="round"/>
+      <rect x="430" y="111" width="18" height="14" rx="2" fill="#f2b705"/>
+      <text x="300" y="104" text-anchor="middle" font-size="12" fill="#c9cfd8">USB <tspan font-weight="700" fill="#e8ebf0">data</tspan> cable</text>
+      <!-- computer -->
+      <rect x="450" y="40" width="170" height="112" rx="8" fill="#15181b" stroke="#3a414a" stroke-width="2"/>
+      <rect x="462" y="52" width="146" height="88" rx="4" fill="#0f1216"/>
+      <text x="535" y="92" text-anchor="middle" font-size="13" fill="#e8ebf0">Chrome or Edge</text>
+      <text x="535" y="110" text-anchor="middle" font-size="11" fill="#8c96a3">this page</text>
+      <path d="M432 152 L 638 152 L 626 170 L 444 170 Z" fill="#262b31" stroke="#3a414a"/>
+      <!-- ports on the side of the computer -->
+      <rect x="450" y="112" width="8" height="12" fill="#0b0d10" stroke="#8c96a3"/>
+      <rect x="450" y="132" width="8" height="12" fill="#0b0d10" stroke="#8c96a3"/>
+      <text x="470" y="123" font-size="11" font-weight="700" fill="#f2b705">1</text>
+      <text x="470" y="143" font-size="11" font-weight="700" fill="#f2b705">2</text>
+      <!-- try the other port -->
+      <path d="M412 124 C 392 132, 396 142, 440 140" stroke="#f2b705" stroke-width="2" stroke-dasharray="5 4" fill="none"/>
+      <path d="M440 140 l -9 -5 l 1 10 z" fill="#f2b705"/>
+      <text x="500" y="196" text-anchor="middle" font-size="12" fill="#e8ebf0"><tspan font-weight="700" fill="#f2b705">1</tspan> Plug into any USB port</text>
+      <text x="500" y="216" text-anchor="middle" font-size="12" fill="#e8ebf0"><tspan font-weight="700" fill="#f2b705">2</tspan> Not connecting? Unplug, use the other port</text>
+    </svg>
     <ol>
       <li>Plug the Spotter, or any of these dev boards, into the computer with a <strong>data</strong> USB cable: classic ESP32 (ESP32-WROOM-32 / -32U), ESP32-S3, ESP32-C3, ESP32-C6 or ESP32-C5. The page reads which chip it is and installs the matching firmware. On boards with two USB ports, use the one marked <strong>USB</strong> (not UART) on a C3, C5 or C6.</li>
       <li>Click the button, pick the serial port that appears (usually <code>USB Serial</code>, <code>USB JTAG/serial debug unit</code>, <code>CP210x</code> or <code>CH340</code>), and let it run — about a minute.</li>
       <li>When it says done, unplug and plug it back in. The LED blinks twice (white on boards with a colour LED) and it advertises as <code>Wavelens-XXXX</code>; pair it in the app.</li>
     </ol>
-    <esp-web-install-button manifest="manifest.json?b=9434cb0">
+    <p class="tip"><strong>Doesn't connect the first time?</strong> That's common. Unplug the Spotter, wait a few seconds, plug it into a <strong>different USB port</strong> on the computer, and press the button again. If your board has two USB ports of its own, try its other one too.</p>
+    <esp-web-install-button manifest="manifest.json?b=5955912">
       <span slot="unsupported" class="nope">This browser can't talk to USB serial. Use Chrome or Edge on a computer.</span>
       <span slot="not-allowed" class="nope">Open this page over HTTPS to flash.</span>
     </esp-web-install-button>
@@ -43,7 +89,7 @@
   <h2 id="c5-cc1101">ESP32-C5 with a CC1101 (new, being proven)</h2>
   <div class="box">
     <p>Wired a CC1101 sub-GHz module to an ESP32-C5 (for example a Waveshare ESP32-C5-Zero)? This build adds rtl_433 decoders on 433.92&nbsp;MHz (tyre sensors, key fobs, remotes, weather sensors) to the C5's 2.4 and 5&nbsp;GHz Wi-Fi and Bluetooth. Wire it as in the <a href="https://wavelensapp.us/hardware.html#c5-cc1101">wiring diagram</a> first, then install with this button. The plain button above would install the C5 build without the CC1101. It is new and still being proven: on a tester&rsquo;s board, earlier images dropped the Bluetooth link after about 40&nbsp;s, and the current build has a fix that hasn&rsquo;t been confirmed yet. Tell us how yours does. Receive only: the CC1101 is never told to transmit. Flashed before 26&nbsp;November? Flash it once more from here: the build now needs a bigger app slot, and this button sets up the new memory layout (the phone can't). That wipes the board's pairing, so pair the phone again afterwards. After that, updates work from here or from the Wavelens app.</p>
-    <esp-web-install-button manifest="manifest-esp32c5-cc1101.json?b=9434cb0">
+    <esp-web-install-button manifest="manifest-esp32c5-cc1101.json?b=5955912">
       <button slot="activate">Install C5 + CC1101 firmware</button>
       <span slot="unsupported" class="nope">This browser can't talk to USB serial. Use Chrome or Edge on a computer.</span>
       <span slot="not-allowed" class="nope">Open this page over HTTPS to flash.</span>
@@ -52,6 +98,7 @@
 
   <h2>If the port doesn't show up</h2>
   <ul>
+    <li>Unplug it and plug it into another USB port on the computer, then press the button again. This fixes most first-time connection problems.</li>
     <li>Try another cable; many are charge-only.</li>
     <li>Windows may need the CP210x or CH340 driver for the board's USB chip (the board's maker links it).</li>
     <li>Some boards need <strong>BOOT</strong> held while the connection starts (common on C3 SuperMini and XIAO boards: hold BOOT, tap RESET, let go of BOOT); the Spotter we ship doesn't.</li>
