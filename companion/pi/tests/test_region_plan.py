@@ -87,7 +87,7 @@ class BridgePlanTest(unittest.TestCase):
         self.assertEqual(b.follow_mode(476.9), "auto")
         self.assertIsNone(b.follow_mode(855.0))
         plan = b.plan_radios([(0, "00000001", "Generic"), (1, "00000002", "Generic"), (2, "00000003", "Generic")], False)
-        self.assertEqual(plan["sweeps"], ["144M:174M:12.5k@00000002", "403M:430M:12.5k@00000002", "450M:520M:12.5k@00000002"])
+        self.assertEqual(plan["sweeps"], ["70M:88M:12.5k@00000002", "144M:174M:12.5k@00000002", "403M:430M:12.5k@00000002", "450M:520M:12.5k@00000002"])
         self.assertEqual(regions.rtl433_args(b.REGION["pack"], b.RTL433_DEFAULT_ARGS), "-f 433.92M -f 915M -H 30 -g 40")
         self.region("US")
         self.assertEqual((b.SWEEP_UHF, b.CC_BANDS, b.FOLLOW_BANDS), us)

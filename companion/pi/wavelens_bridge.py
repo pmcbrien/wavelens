@@ -4391,6 +4391,7 @@ def cc_hunt(first: list) -> None:
             stale_bands = []
             for _, lo, hi, label in covered:
                 here, n = sweep_steady(lo, hi, time.time())
+                here = cc_drop_analog(here)
                 if n < 3:
                     # No fresh passes of this band: the sweep was off the dongle (listening borrows it) or
                     # has not got round to it. Not evidence of silence — carry over what the last hunt
@@ -4495,7 +4496,7 @@ def cc_hunt(first: list) -> None:
                       + (": " + err.strip().splitlines()[-1] if err.strip() else "")
                       + (f"; kept {len(old)} from before" if old else ""), file=sys.stderr)
                 continue
-            here = [(m, lvl) for m, lvl in cc_steady(rows) if all(abs(m - f) > 0.02 for f, _ in found)]
+            here = cc_drop_analog([(m, lvl) for m, lvl in cc_steady(rows) if all(abs(m - f) > 0.02 for f, _ in found)])
             print(f"bridge: control-channel hunt: {label}: {len(rows)} rows, {len(here)} steady"
                   + (" — " + ", ".join(f"{m:.4f} (+{l:.0f} dB)" for m, l in sorted(here, key=lambda c: -c[1])[:4]) if here else ""),
                   file=sys.stderr)
@@ -4644,6 +4645,43 @@ def sweep_steady(lo_mhz: float, hi_mhz: float, now: float):
         if at is not None:
             out.append((at, over))
     return out, nread
+
+
+def rr_listed_analog(mhz: float):
+    """The RadioReference row for an analog conventional channel (FM / FMN / AM, not a trunked site) at mhz,
+    allowing for the dongle's error, or None. A steady carrier that is a known analog repeater or link (as
+    Queensland's police and ambulance repeaters are) is a channel to listen to, not a trunking control
+    channel: probing it for P25/DMR sync only wastes the hunt and keeps it from being heard."""
+    if RR is None:
+        return None
+    try:
+        hits = RR.lookup(mhz, 14.0)
+    except Exception:
+        return None
+    for _, _, row in hits:
+        if row.get("_site"):
+            continue
+        if (row.get("Mode") or "").strip().upper() in ("FM", "FMN", "AM"):
+            return row
+    return None
+
+
+def cc_drop_analog(cands: list) -> list:
+    """Candidates without the ones RadioReference lists as analog conventional channels (said once each)."""
+    keep = []
+    told = TRUNK.setdefault("analog_told", set())
+    for m, lvl in cands:
+        row = rr_listed_analog(m)
+        if row is None:
+            keep.append((m, lvl))
+            continue
+        key = round(m, 3)
+        if key not in told:
+            told.add(key)
+            print(f"bridge: control-channel hunt: {m:.4f} MHz is a listed analog channel "
+                  f"({(row.get('Description') or row.get('Alpha Tag') or '').strip()[:60]}): left for listening, "
+                  "not tried as a control channel", file=sys.stderr)
+    return keep
 
 
 def sweep_covers(lo_mhz: float, hi_mhz: float) -> bool:
@@ -6406,14 +6444,27 @@ def _serve_listen(req: tuple, gen: int) -> None:
                 ran = time.time() - (LISTEN.get("tuned_at") or time.time())
                 # Why it stopped goes to the journal in full; the phone gets one plain line.
                 log = list(getattr(p, "err_log", None) or getattr(p, "err_tail", []))
+                # When dsd-fme quits because rtl_tcp closed the connection, the reason is rtl_tcp's, not dsd-fme's:
+                # its own last lines (a USB transfer error, a lost device) go in the journal too.
+                feeder = procs[0] if len(procs) > 1 and procs[0] is not p else None
+                flog = list(getattr(feeder, "err_log", None) or getattr(feeder, "err_tail", None) or []) if feeder else []
                 print(f"bridge: listen: {tool} stopped by itself after {ran:.0f} s on {mhz:.4f} MHz {mode}"
                       + (" (exit code %s)" % procs[-1].poll() if procs else "")
-                      + "; its last lines: " + (" | ".join(log) or "none"), file=sys.stderr)
+                      + "; its last lines: " + (" | ".join(log) or "none")
+                      + (f"; rtl_tcp's last lines: {' | '.join(flog)}" if flog else ""), file=sys.stderr)
                 # A decoder that ran for a while and then quit is restarted where it was: going back to find
                 # the system again costs about 25 s of silence. One that cannot stay up at all (three starts in
                 # a row under RESTART_MIN_S) is stopped, as before, so a broken setup does not spin.
                 LISTEN["quick_exits"] = 0 if ran >= RESTART_MIN_S else LISTEN.get("quick_exits", 0) + 1
-                if LISTEN["quick_exits"] < 3:
+                if mode == "auto" and not LISTEN.get("detected") and ran < RESTART_MIN_S:
+                    # The digital probe could not stay up long enough to find a sync (on some USB setups rtl_tcp
+                    # drops its client within seconds). Most conventional channels are analog FM: play it as FM
+                    # (rtl_fm, no network hop) rather than restart the probe and lose the transmission.
+                    LISTEN["quick_exits"] = 0
+                    LISTEN["detected"] = "FM"
+                    listen_status(f"the digital probe kept dropping on {mhz:.4f} MHz; playing it as FM")
+                    listen_resolve("fm", "digital probe dropped before any sync: playing FM")
+                elif LISTEN["quick_exits"] < 3:
                     listen_status(f"the decoder stopped; restarting on {mhz:.4f} MHz")
                     listen_resolve(mode, f"{tool} stopped by itself, restarting")
                 else:
