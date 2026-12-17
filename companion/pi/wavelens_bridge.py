@@ -5354,6 +5354,55 @@ def hone(reading: float) -> None:
         listen_status(f"retuned to {target:.4f} MHz: the carrier averages {mean:.4f}")
 
 
+# A listening dongle can hang without leaving the bus (a supply dip, a tool killed mid-stream): it still
+# enumerates, the app still counts it, rtl_fm/rtl_tcp keep running, but no samples come and the scanner is
+# silent until the Pi reboots (17 Dec 2026, car Pi). Squelch means silence is normal, so the watch looks at
+# the tool that reads the dongle instead: streaming, rtl_fm and rtl_tcp use CPU all the time (the demod and
+# the 2.4 Msps copy); blocked on a dongle that sends nothing they use none. That is power-cycled from software
+# (usb_reset), the same fix the sweep's own stall watch uses, and the listen starts again.
+LISTEN_STALL_S = 15.0          # look this often
+LISTEN_STALL_TICKS = 3         # CPU clock ticks (1/100 s) a streaming reader uses far more than this in 15 s
+LISTEN_STALL_GRACE_S = 8.0     # after a tune the tool is opening the dongle: leave it be
+LISTEN_RESET_LIMIT = 3         # resets in LISTEN_RESET_WINDOW_S before the watch stops and says why
+LISTEN_RESET_WINDOW_S = 600.0
+LISTEN_RESETS: "list[float]" = []
+
+
+def proc_cpu_ticks(pid: int) -> "int | None":
+    """utime + stime of a process, in clock ticks; None when it is gone or unreadable."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])     # fields 14 and 15 of stat(5), counted after the name
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def dongle_reader(procs: list):
+    """The listen tool that reads the dongle itself (rtl_fm, or rtl_tcp feeding dsd-fme); None for OP25,
+    which has its own stall watch (op25_poll)."""
+    for q in procs:
+        args = getattr(q, "args", None) or []
+        if args and os.path.basename(str(args[0])) in ("rtl_fm", "rtl_tcp"):
+            return q
+    return None
+
+
+def listen_reader_hung(ticks_then: "int | None", ticks_now: "int | None") -> bool:
+    """The reader used (almost) no CPU between two looks: it is blocked on a dongle that stopped streaming."""
+    return ticks_then is not None and ticks_now is not None and ticks_now - ticks_then < LISTEN_STALL_TICKS
+
+
+def listen_reset_allowed(now: float) -> bool:
+    """Rate limit: a dongle that hangs again and again is a power or cable fault, and resetting it every
+    15 s can lock an RTL2832 up until it is unplugged. Records the reset when it is allowed."""
+    LISTEN_RESETS[:] = [t for t in LISTEN_RESETS if now - t < LISTEN_RESET_WINDOW_S]
+    if len(LISTEN_RESETS) >= LISTEN_RESET_LIMIT:
+        return False
+    LISTEN_RESETS.append(now)
+    return True
+
+
 def listen_worker() -> None:
     while True:
         with LISTEN_CV:
@@ -6166,11 +6215,39 @@ def _serve_listen(req: tuple, gen: int) -> None:
     need = int(in_rate * LISTEN_FRAME / LISTEN_RATE) * 2      # one 40 ms frame at the input rate
     buf = b""
 
+    reader = dongle_reader(procs)
+    stall = {"at": time.time() + LISTEN_STALL_GRACE_S, "ticks": None}
+
     def watch():                             # squelched, the tools send nothing, so the reads below can't notice
         while p.poll() is None:
             if LISTEN["gen"] != gen:
                 break                        # retuned or stopped
             now = time.time()
+            if reader is not None and now >= stall["at"]:
+                ticks = proc_cpu_ticks(reader.pid)
+                hung = listen_reader_hung(stall["ticks"], ticks)
+                stall["at"], stall["ticks"] = now + LISTEN_STALL_S, ticks
+                if hung:
+                    tool = os.path.basename(str(reader.args[0]))
+                    dongle = LISTEN.get("dev") or "0"
+                    if listen_reset_allowed(now):
+                        print(f"bridge: listen: {tool} got no samples from RTL-SDR {dongle} for {LISTEN_STALL_S:.0f} s "
+                              "(the dongle is on USB but hung); resetting it and listening again", file=sys.stderr)
+                        listen_status("the listening RTL-SDR stopped sending; resetting it")
+                        stop_tools(procs)
+                        LISTEN["reset_at"] = time.time()   # hotplug: this re-enumeration is ours, not a drop
+                        usb_reset(dongle)
+                        time.sleep(3.0)
+                        op25_unbench("the listening dongle was reset")
+                        listen_resolve(LISTEN["mode"], "listening dongle reset after it hung")
+                        break
+                    if not LISTEN.get("hung_told") or now - LISTEN["hung_told"] > 600:
+                        LISTEN["hung_told"] = now
+                        print(f"bridge: listen: RTL-SDR {dongle} hung {LISTEN_RESET_LIMIT} times in "
+                              f"{LISTEN_RESET_WINDOW_S / 60:.0f} min; not resetting it again for now. That is the "
+                              "dongle losing power: a 5 V 5 A supply, a shorter cable or a powered hub", file=sys.stderr)
+                        emit({"t": "status", "msg": f"RTL-SDR {dongle} keeps hanging while listening: check its power, "
+                                                    "cable or use a powered hub", "band": state["band"], "mode": state["mode"]})
             if now > LISTEN["until"]:
                 if LISTEN["follow"] and now <= LISTEN["follow_until"]:
                     # Follow is on and the app is still renewing it: a system that stays busy (or is held)
@@ -7005,7 +7082,9 @@ def hotplug_watch() -> None:
                 RESCUE.step(time.time())
             dev = LISTEN.get("dev") or ""
             t = time.time()
-            if listen_dongle_reenumerated(addr, now, dev):
+            if listen_dongle_reenumerated(addr, now, dev) and t - LISTEN.get("reset_at", 0.0) < 15.0:
+                pass                                 # the listen's stall watch reset it and is restarting the listen itself
+            elif listen_dongle_reenumerated(addr, now, dev):
                 FLAPS["at"] = [x for x in FLAPS["at"] if t - x <= 900] + [t]
                 hold, FLAPS["level"] = flap_hold(FLAPS["at"], t, FLAPS["level"])
                 if hold:
