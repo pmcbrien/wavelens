@@ -51,6 +51,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -7052,9 +7053,75 @@ def hotplug_watch() -> None:
             print(f"bridge: hotplug: {e}", file=sys.stderr)
 
 
+REPLAN_STAMP = "/run/wavelens/replan.json"
+REPLAN_GAP_S = 120.0       # at most one re-plan restart every two minutes (a dongle that keeps flapping can't loop it)
+
+
+def replan_due(now_rtl: "set[str]", wall: "float | None" = None, stamp: "str | None" = None,
+               count: "int | None" = None) -> "set[str]":
+    """RTL-SDRs on the bus now that the start-up plan never saw. In a car the dongles often come up after the
+    bridge has planned (the supply sags while the engine cranks; BootRecovery resets the controller a minute
+    later): hotplug could only hand the first late one "listen + sweep" without the listen worker, Follow or
+    the band scan running, and a second late one nothing at all, so the scanner stayed dead until a reboot
+    (16 Dec 2026). Returns the late serials once the bus has shown the same set on two looks in a row (10 s
+    apart), and nothing while a re-plan ran in the last two minutes or an update is installing."""
+    planned = AUTO.get("planned")
+    if planned is None:
+        return set()
+    # cheap dongles all say serial 00000001, so a late twin adds no new serial: count them on the bus too
+    count = len(usb_rtl_serials()) if count is None else count
+    extra = set(now_rtl) - set(planned)
+    if not extra and count > AUTO.get("planned_n", count):
+        extra = set(now_rtl)
+    if not extra:
+        AUTO["grew"] = None
+        return set()
+    look = (frozenset(now_rtl), count)
+    if AUTO.get("grew") != look:
+        AUTO["grew"] = look                  # first look: let the bus settle (the other dongles may be seconds behind)
+        return set()
+    stamp = stamp or REPLAN_STAMP
+    wall = time.time() if wall is None else wall
+    try:
+        with open(stamp) as f:
+            last = float(json.load(f).get("at", 0))
+    except (OSError, ValueError, AttributeError, TypeError):
+        last = 0.0
+    if last and 0 <= wall - last < REPLAN_GAP_S:
+        return set()
+    if update_running():
+        return set()
+    try:
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        with open(stamp, "w") as f:
+            json.dump({"at": wall, "late": sorted(extra)}, f)
+    except OSError:
+        AUTO["planned"], AUTO["grew"] = None, None   # can't rate-limit it: fall back to hotplug's own roles
+        return set()
+    return extra
+
+
+def replan_restart(late: "set[str]") -> None:
+    """Restart the bridge so the plan is redone with every dongle (systemd Restart=always brings it straight
+    back; the SIGTERM hook stops the radio tools and withdraws the advert first). The phone's link drops for
+    a few seconds and its reconnect asks for the scan again."""
+    print(f"bridge: hotplug: RTL-SDR {', '.join(sorted(late))} came up after the radios were planned; "
+          "restarting to plan with every dongle", file=sys.stderr)
+    emit({"t": "status", "msg": "A radio came up late: restarting the Scanner to use every dongle (about 15 s)",
+          "band": state["band"], "mode": state["mode"]})
+    sys.stderr.flush()
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def hotplug_step(now_rtl: "set[str]", hk: bool) -> None:
     """One look at the bus (hotplug_watch). A listening dongle that drops off and comes back gets
     listening back: while it was gone the job moved to the sweep dongle, which then had to share."""
+    late = replan_due(now_rtl)
+    if late:
+        replan_restart(late)
+        return
+    if AUTO.get("grew") is not None:
+        return                                # a dongle the plan never saw: wait one more look before using it
     a = AUTO["args"]
     gone = AUTO["known"] - now_rtl
     new = now_rtl - AUTO["known"]
@@ -8088,6 +8155,10 @@ def main() -> None:
         if not rtls and not hackrf:
             print("bridge: auto: no radio on the bus yet — waiting; plug one in and it is taken up", file=sys.stderr)
     AUTO["known"] = set(usb_rtl_serials()); AUTO["hackrf"] = hackrf_on_usb()
+    if AUTO["on"] or os.environ.get("WAVELENS_AUTO", "0").strip() == "1":
+        # the dongles this start planned for; one that turns up later gets the plan redone (replan_due)
+        AUTO["planned"] = set(AUTO["known"]) | {r[1] for r in (rtls if AUTO["on"] else [])}
+        AUTO["planned_n"] = len(usb_rtl_serials())
     if RESCUE is not None:
         RESCUE.remember(radio_power.rtl_ports(), time.time())
     threading.Thread(target=hotplug_watch, daemon=True).start()

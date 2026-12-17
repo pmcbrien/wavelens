@@ -362,3 +362,83 @@ class DecoderRestartRace(unittest.TestCase):
         role = "2 RTL-SDR (00000001: listen, 00000002: sensors) · no HackRF"
         self.assertTrue(b.hw_line_say(a, gone, None, 10.0)[0])
         self.assertTrue(b.hw_line_say(a, role, None, 10.0)[0])
+
+
+class LateDongleReplan(unittest.TestCase):
+    """A dongle the start-up plan never saw (a car start: the bridge planned before USB came back) gets the
+    plan redone by a restart, once the bus has held still for one look, and at most every two minutes."""
+
+    def setUp(self):
+        b = self.b = load_bridge()
+        b.emit = lambda *a, **k: None
+        b.hello = lambda *a, **k: None
+        b.update_running = lambda: False
+        self.dir = tempfile.mkdtemp()
+        self.stamp = os.path.join(self.dir, "replan.json")
+        self.restarts = []
+        b.replan_restart = lambda late: self.restarts.append(sorted(late))
+        b.REPLAN_STAMP = self.stamp
+        b.AUTO.update({"on": True, "known": set(), "planned": set(), "planned_n": 0, "grew": None,
+                       "hackrf": False, "args": None, "rtl433": None, "listen_home": None})
+        b.LISTEN["dev"] = ""
+        b.usb_rtl_serials = lambda: sorted(self.bus)
+        self.bus = set()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def look(self, *sns):
+        self.bus = set(sns)
+        self.b.hotplug_step(set(sns), False)
+
+    def test_no_dongles_at_start_then_two_restart_once(self):
+        self.look(LISTEN_SN)                         # first one up: wait
+        self.look(LISTEN_SN, SWEEP_SN)               # the second: the bus changed, wait again
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(self.b.LISTEN["dev"], "")   # no half-plan (listen without its worker) meanwhile
+        self.look(LISTEN_SN, SWEEP_SN)               # same on two looks: re-plan
+        self.assertEqual(self.restarts, [[LISTEN_SN, SWEEP_SN]])
+
+    def test_one_planned_second_late(self):
+        b = self.b
+        b.AUTO.update({"known": {LISTEN_SN}, "planned": {LISTEN_SN}, "planned_n": 1})
+        self.look(LISTEN_SN, SWEEP_SN)
+        self.look(LISTEN_SN, SWEEP_SN)
+        self.assertEqual(self.restarts, [[SWEEP_SN]])
+
+    def test_rate_limited(self):
+        with open(self.stamp, "w") as f:
+            json.dump({"at": time.time() - 30}, f)
+        self.look(LISTEN_SN)
+        self.look(LISTEN_SN)
+        self.assertEqual(self.restarts, [])
+
+    def test_planned_dongle_returning_is_not_a_replan(self):
+        b = self.b
+        b.AUTO.update({"known": {LISTEN_SN, SWEEP_SN}, "planned": {LISTEN_SN, SWEEP_SN}, "planned_n": 2})
+        b.LISTEN["dev"] = LISTEN_SN
+        self.look(SWEEP_SN)
+        self.look(LISTEN_SN, SWEEP_SN)
+        self.look(LISTEN_SN, SWEEP_SN)
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(b.LISTEN["dev"], LISTEN_SN)
+
+    def test_late_twin_with_the_same_serial(self):
+        b = self.b
+        b.AUTO.update({"known": {LISTEN_SN}, "planned": {LISTEN_SN}, "planned_n": 1})
+        b.usb_rtl_serials = lambda: [LISTEN_SN, LISTEN_SN]     # two cheap dongles, both 00000001
+        b.hotplug_step({LISTEN_SN}, False)
+        b.hotplug_step({LISTEN_SN}, False)
+        self.assertEqual(self.restarts, [[LISTEN_SN]])
+
+    def test_not_while_updating(self):
+        self.b.update_running = lambda: True
+        self.look(LISTEN_SN)
+        self.look(LISTEN_SN)
+        self.assertEqual(self.restarts, [])
+
+    def test_manual_config_never_replans(self):
+        self.b.AUTO["planned"] = None
+        self.look(LISTEN_SN)
+        self.look(LISTEN_SN)
+        self.assertEqual(self.restarts, [])
