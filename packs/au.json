@@ -3,8 +3,8 @@
   "format": 1,
   "country": "AU",
   "name": "Australia",
-  "pack_version": 3,
-  "pack_date": "2026-11-02",
+  "pack_version": 6,
+  "pack_date": "2026-12-16",
   "status": "testing",
   "summary": "Community pack for Australia: band names from the ACMA spectrum plan, 433 MHz tyre sensors and fobs, km/h, plate-reader makers used in Australia. In testing: expect mislabels and report them.",
   "units": "metric",
@@ -159,7 +159,14 @@
     "Speed-measuring devices are not detected: using a radar or speed-camera detector is an offence in every Australian state and territory (WA banned them from October 2020), and some definitions cover any device that detects speed-measuring equipment. Rules for speed-enforcement makers are switched off in this pack.",
     "Plate readers: Elsag, Neology (formerly PIPS), Tattile, Kapsch and Motorola rules apply everywhere; this pack adds Genetec AutoVu (parking) and Adaptive Recognition, plus Australian fleet makers (MTData, Teletrac Navman, MiX) as non-alerting fleet hardware. Some systems in use in Australia publish no radio identifiers, so they are not detected.",
     "Band names come from the ACMA spectrum plan. A frequency the pack does not name shows as a plain carrier rather than a US label.",
-    "Remote ID is not mandated in Australia, so fewer drones announce themselves; DJI's own broadcast still works."
+    "Remote ID is not mandated in Australia, so fewer drones announce themselves; DJI's own broadcast still works.",
+    "Scanner: the Raspberry Pi sweeps 144–174, 403–430 and 450–520 MHz (not the US 800 MHz band), looks for trunked control channels in the 400 MHz band first, and Follow tunes 27 MHz CB, air band, VHF, the 400 MHz band and UHF up to 520 MHz, UHF CB included.",
+    "VHF low band (70-88 MHz) is swept and followed (analog FM): Queensland fire, rural fire and Parks channels sit around 79 MHz."
+  ],
+  "legal": [
+    "Using a radar or speed-camera detector is an offence in every Australian state and territory, so this pack turns off detection of speed-enforcement makers.",
+    "Rules on receiving radio, and on passing on what you hear, differ by state. Most police networks are encrypted; encrypted calls are never decoded. Don't record, share or act on messages not meant for the public.",
+    "This is general information, not legal advice. Check the rules in your state."
   ],
   "companion": {
     "drop_us_bands": true,
@@ -331,6 +338,80 @@
         "hi": 108,
         "name": "FM broadcast",
         "kind": "bg"
+      }
+    ],
+    "sweeps": {
+      "vhf": [
+        "70M:88M:12.5k",
+        "144M:174M:12.5k"
+      ],
+      "uhf": [
+        "403M:430M:12.5k",
+        "450M:520M:12.5k"
+      ],
+      "ism": [
+        "915M:928M:25k",
+        "1240M:1300M:100k",
+        "1559M:1610M:100k"
+      ]
+    },
+    "cc_bands": [
+      {
+        "lo": 403,
+        "hi": 430,
+        "name": "400 MHz"
+      },
+      {
+        "lo": 450,
+        "hi": 520,
+        "name": "UHF"
+      },
+      {
+        "lo": 148,
+        "hi": 174,
+        "name": "VHF"
+      }
+    ],
+    "follow_bands": [
+      {
+        "lo": 26.96,
+        "hi": 27.41,
+        "mode": "am"
+      },
+      {
+        "lo": 70,
+        "hi": 88,
+        "mode": "auto"
+      },
+      {
+        "lo": 118,
+        "hi": 137,
+        "mode": "am"
+      },
+      {
+        "lo": 137,
+        "hi": 174,
+        "mode": "auto"
+      },
+      {
+        "lo": 403,
+        "hi": 430,
+        "mode": "auto"
+      },
+      {
+        "lo": 430,
+        "hi": 433.05,
+        "mode": "auto"
+      },
+      {
+        "lo": 434.79,
+        "hi": 450,
+        "mode": "auto"
+      },
+      {
+        "lo": 450,
+        "hi": 520,
+        "mode": "auto"
       }
     ]
   },
