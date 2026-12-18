@@ -5412,6 +5412,7 @@ LISTEN_STALL_GRACE_S = 8.0     # after a tune the tool is opening the dongle: le
 LISTEN_RESET_LIMIT = 3         # resets in LISTEN_RESET_WINDOW_S before the watch stops and says why
 LISTEN_RESET_WINDOW_S = 600.0
 LISTEN_RESETS: "list[float]" = []
+LISTEN_RESET_SETTLE_S = 3.0    # after the reset: the dongle re-enumerates in about a second
 
 
 def proc_cpu_ticks(pid: int) -> "int | None":
@@ -5424,19 +5425,29 @@ def proc_cpu_ticks(pid: int) -> "int | None":
         return None
 
 
+# The APCO25 decoder (OP25's rx.py) is a GNU Radio flowgraph: streaming 960 kS/s it keeps most of a core busy
+# (hundreds of ticks in 15 s), but its HTTP terminal still answers the bridge's twice-a-second poll when the
+# dongle is hung, so it never goes quite to zero.
+OP25_STALL_TICKS = 40
+
+
 def dongle_reader(procs: list):
-    """The listen tool that reads the dongle itself (rtl_fm, or rtl_tcp feeding dsd-fme); None for OP25,
-    which has its own stall watch (op25_poll)."""
+    """The listen tool that reads the dongle itself: rtl_fm, rtl_tcp feeding dsd-fme, or the APCO25 decoder."""
     for q in procs:
-        args = getattr(q, "args", None) or []
-        if args and os.path.basename(str(args[0])) in ("rtl_fm", "rtl_tcp"):
+        args = [str(a) for a in (getattr(q, "args", None) or [])]
+        if args and (os.path.basename(args[0]) in ("rtl_fm", "rtl_tcp") or "rx.py" in args[:3]):
             return q
     return None
 
 
-def listen_reader_hung(ticks_then: "int | None", ticks_now: "int | None") -> bool:
+def reader_min_ticks(proc) -> int:
+    args = [str(a) for a in (getattr(proc, "args", None) or [])]
+    return OP25_STALL_TICKS if "rx.py" in args[:3] else LISTEN_STALL_TICKS
+
+
+def listen_reader_hung(ticks_then: "int | None", ticks_now: "int | None", least: int = LISTEN_STALL_TICKS) -> bool:
     """The reader used (almost) no CPU between two looks: it is blocked on a dongle that stopped streaming."""
-    return ticks_then is not None and ticks_now is not None and ticks_now - ticks_then < LISTEN_STALL_TICKS
+    return ticks_then is not None and ticks_now is not None and ticks_now - ticks_then < least
 
 
 def listen_reset_allowed(now: float) -> bool:
@@ -5631,8 +5642,20 @@ def op25_poll(proc, gen: int) -> None:
                     if LISTEN["follow"] and not HUNT["on"]:
                         threading.Thread(target=cc_hunt, args=([],), daemon=True).start()
                 return
-            print(f"bridge: listen: APCO25 decoder silent for {OP25_STALL_S:.0f} s on {mhz:.4f} MHz "
-                  f"(no control channel, no call); restarting it", file=sys.stderr)
+            # A control channel that was decoding and went silent is a dongle that stopped delivering samples:
+            # restarting the decoder alone reopened the same hung dongle and the control channel never came back
+            # (17 Dec 2026, car Pi). Power-cycle it first, within the listen's reset limit.
+            dongle = LISTEN.get("dev") or "0"
+            if listen_reset_allowed(now):
+                print(f"bridge: listen: APCO25 decoder silent for {OP25_STALL_S:.0f} s on {mhz:.4f} MHz "
+                      f"(no control channel, no call); resetting RTL-SDR {dongle} and restarting it", file=sys.stderr)
+                stop_tools([proc])
+                LISTEN["reset_at"] = time.time()
+                usb_reset(dongle)
+                time.sleep(LISTEN_RESET_SETTLE_S)
+            else:
+                print(f"bridge: listen: APCO25 decoder silent for {OP25_STALL_S:.0f} s on {mhz:.4f} MHz "
+                      f"(no control channel, no call); restarting it", file=sys.stderr)
             heard_at = 0.0
             listen_resolve(LISTEN["mode"], "APCO25 decoder stopped decoding")
             return
@@ -6347,7 +6370,33 @@ def _serve_listen(req: tuple, gen: int) -> None:
     buf = b""
 
     reader = dongle_reader(procs)
+    t0 = proc_cpu_ticks(reader.pid) if reader is not None else None
     stall = {"at": time.time() + LISTEN_STALL_GRACE_S, "ticks": None}
+
+    def reset_hung(now: float, why: str) -> bool:
+        """The listening dongle is hung: power-cycle it and listen again (True), or, past the reset limit,
+        say so (False)."""
+        tool = "APCO25" if "rx.py" in [str(a) for a in reader.args[:3]] else os.path.basename(str(reader.args[0]))
+        dongle = LISTEN.get("dev") or "0"
+        if listen_reset_allowed(now):
+            print(f"bridge: listen: {tool} got no samples from RTL-SDR {dongle} ({why}; the dongle is on USB but "
+                  "hung); resetting it and listening again", file=sys.stderr)
+            listen_status("the listening RTL-SDR stopped sending; resetting it")
+            stop_tools(procs)
+            LISTEN["reset_at"] = time.time()   # hotplug: this re-enumeration is ours, not a drop
+            usb_reset(dongle)
+            time.sleep(LISTEN_RESET_SETTLE_S)
+            op25_unbench("the listening dongle was reset")
+            listen_resolve(LISTEN["mode"], "listening dongle reset after it hung")
+            return True
+        if not LISTEN.get("hung_told") or now - LISTEN["hung_told"] > 600:
+            LISTEN["hung_told"] = now
+            print(f"bridge: listen: RTL-SDR {dongle} hung {LISTEN_RESET_LIMIT} times in "
+                  f"{LISTEN_RESET_WINDOW_S / 60:.0f} min; not resetting it again for now. That is the "
+                  "dongle losing power: a 5 V 5 A supply, a shorter cable or a powered hub", file=sys.stderr)
+            emit({"t": "status", "msg": f"RTL-SDR {dongle} keeps hanging while listening: check its power, "
+                                        "cable or use a powered hub", "band": state["band"], "mode": state["mode"]})
+        return False
 
     def watch():                             # squelched, the tools send nothing, so the reads below can't notice
         while p.poll() is None:
@@ -6356,29 +6405,10 @@ def _serve_listen(req: tuple, gen: int) -> None:
             now = time.time()
             if reader is not None and now >= stall["at"]:
                 ticks = proc_cpu_ticks(reader.pid)
-                hung = listen_reader_hung(stall["ticks"], ticks)
+                hung = listen_reader_hung(stall["ticks"], ticks, reader_min_ticks(reader))
                 stall["at"], stall["ticks"] = now + LISTEN_STALL_S, ticks
-                if hung:
-                    tool = os.path.basename(str(reader.args[0]))
-                    dongle = LISTEN.get("dev") or "0"
-                    if listen_reset_allowed(now):
-                        print(f"bridge: listen: {tool} got no samples from RTL-SDR {dongle} for {LISTEN_STALL_S:.0f} s "
-                              "(the dongle is on USB but hung); resetting it and listening again", file=sys.stderr)
-                        listen_status("the listening RTL-SDR stopped sending; resetting it")
-                        stop_tools(procs)
-                        LISTEN["reset_at"] = time.time()   # hotplug: this re-enumeration is ours, not a drop
-                        usb_reset(dongle)
-                        time.sleep(3.0)
-                        op25_unbench("the listening dongle was reset")
-                        listen_resolve(LISTEN["mode"], "listening dongle reset after it hung")
-                        break
-                    if not LISTEN.get("hung_told") or now - LISTEN["hung_told"] > 600:
-                        LISTEN["hung_told"] = now
-                        print(f"bridge: listen: RTL-SDR {dongle} hung {LISTEN_RESET_LIMIT} times in "
-                              f"{LISTEN_RESET_WINDOW_S / 60:.0f} min; not resetting it again for now. That is the "
-                              "dongle losing power: a 5 V 5 A supply, a shorter cable or a powered hub", file=sys.stderr)
-                        emit({"t": "status", "msg": f"RTL-SDR {dongle} keeps hanging while listening: check its power, "
-                                                    "cable or use a powered hub", "band": state["band"], "mode": state["mode"]})
+                if hung and reset_hung(now, f"no CPU use in {LISTEN_STALL_S:.0f} s"):
+                    break
             if now > LISTEN["until"]:
                 if LISTEN["follow"] and now <= LISTEN["follow_until"]:
                     # Follow is on and the app is still renewing it: a system that stays busy (or is held)
@@ -6441,6 +6471,14 @@ def _serve_listen(req: tuple, gen: int) -> None:
                         break
                 if not LISTEN["detected"] and not active and now - LISTEN["tuned_at"] >= TRUNK_CC_WAIT_S and TRUNK["cc_at"]:
                     TRUNK["cc_at"] = 0.0         # once per candidate
+                    if reader is not None and listen_reader_hung(t0, proc_cpu_ticks(reader.pid), reader_min_ticks(reader)):
+                        # Nothing decoded because no samples came, not because this isn't the control channel:
+                        # forgetting it here made a hung dongle walk through (and forget) every known control
+                        # channel, and the control channel vanished from the app until a reboot (17 Dec 2026).
+                        if reset_hung(now, f"nothing in {TRUNK_CC_WAIT_S:.0f} s on the control channel"):
+                            break
+                        trunk_next(f"no samples on {mhz:.4f} MHz (dongle hung); the control channel is kept")
+                        break
                     cc_forget(mhz)
                     trunk_next(f"no control channel on {mhz:.4f} MHz")
                     break

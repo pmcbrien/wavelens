@@ -167,8 +167,13 @@ class OP25Test(unittest.TestCase):
     def test_repeated_silence_gives_the_frequency_up(self):
         calls = []
         saved = {k: getattr(B, k) for k in ("OP25_STALL_S", "listen_resolve", "cc_forget", "trunk_next_system",
-                                            "listen_status", "listen_stop", "OP25_NO_SYSID_S")}
+                                            "listen_status", "listen_stop", "OP25_NO_SYSID_S",
+                                            "usb_reset", "stop_tools", "LISTEN_RESET_SETTLE_S")}
         B.OP25_STALL_S, B.OP25_NO_SYSID_S = 0.6, 999.0
+        B.usb_reset = lambda dev: calls.append(("reset", dev)) or True
+        B.stop_tools = lambda procs: None
+        B.LISTEN_RESET_SETTLE_S = 0.0
+        B.LISTEN_RESETS.clear()
         B.listen_resolve = lambda mode, why, mhz=None: calls.append(("restart", why))
         B.cc_forget = lambda mhz: calls.append(("forget", mhz))
         B.trunk_next_system = lambda now, force=False: calls.append(("next", force)) or True
@@ -196,7 +201,8 @@ class OP25Test(unittest.TestCase):
             for k, v in saved.items():
                 setattr(B, k, v)
         # the first silences restart the decoder; the last gives the frequency up instead
-        self.assertEqual([c[0] for c in calls], ["restart"] * (B.OP25_STALL_LIMIT - 1) + ["forget", "next"])
+        # each silent stop power-cycles the dongle before the restart (a hung dongle, not a dead channel)
+        self.assertEqual([c[0] for c in calls], ["reset", "restart"] * (B.OP25_STALL_LIMIT - 1) + ["forget", "next"])
         self.assertEqual(calls[-2], ("forget", 857.9625))
         self.assertEqual(B.OP25["stalls"], [])
 
