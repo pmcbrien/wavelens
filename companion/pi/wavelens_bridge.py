@@ -1089,6 +1089,8 @@ def net_join(ssid: str, psk: str, hidden: bool = False, backup: bool = False) ->
     if hidden:
         args += ["hidden", "yes"]
     rc, text = _nm(args, timeout=60)
+    if rc != 0 and psk and "key-mgmt" in text.lower():
+        rc, text = net_join_explicit(ssid, psk, hidden)
     _ADMIN["at"] = 0.0                                   # the hardware line's admin address is stale now
     if rc == 0:
         cur = {}
@@ -1105,6 +1107,49 @@ def net_join(ssid: str, psk: str, hidden: bool = False, backup: bool = False) ->
         msg = net_explain(rc, text, ssid, psk)
         print(f"bridge: wifi: join {ssid!r} failed (nmcli {rc})", file=sys.stderr)
         net_report(msg=msg, ok=False)
+
+
+NET_RESCAN_WAIT_S = 2.0
+
+
+def net_key_mgmt(sec: str) -> str:
+    """NetworkManager's key-mgmt for a scan's SECURITY column: SAE for a WPA3-only network, else WPA-PSK
+    (WPA2, WPA1, or WPA2/WPA3 transition, which takes a WPA2 client)."""
+    up = (sec or "").upper()
+    return "sae" if "WPA3" in up and "WPA2" not in up and "WPA1" not in up else "wpa-psk"
+
+
+def net_join_explicit(ssid: str, psk: str, hidden: bool) -> "tuple[int, str]":
+    """`nmcli dev wifi connect` refuses with "802-11-wireless-security.key-mgmt: property is missing" when it
+    can't tell the network's security from its scan cache, or when a profile of that name is left over (from
+    an earlier failed try or the Pi Imager) without a security type (car Pi, 17 Dec 2026). Say it outright:
+    fix the leftover profile, or make one, with the key-mgmt from a fresh scan, then bring it up."""
+    _nm(["dev", "wifi", "rescan"], timeout=15)
+    time.sleep(NET_RESCAN_WAIT_S)
+    rc, text = _nm(["-t", "-f", "SSID,SECURITY", "dev", "wifi", "list"], timeout=20)
+    sec = ""
+    for line in (text.splitlines() if rc == 0 else []):
+        f = _nm_fields(line)
+        if f and f[0] == ssid:
+            sec = " ".join(f[1:])
+            break
+    km = net_key_mgmt(sec)
+    settings = ["wifi-sec.key-mgmt", km, "wifi-sec.psk", psk]
+    old = [r for r in net_saved() if r["s"] == ssid]
+    print(f"bridge: wifi: joining {ssid!r} with its security set outright ({km}"
+          + (", fixing its saved profile" if old else "") + ")", file=sys.stderr)      # never the password
+    if old:
+        uuid = old[0]["id"]
+        rc, text = _nm(["con", "modify", "uuid", uuid] + settings, timeout=20)
+    else:
+        uuid = ""
+        rc, text = _nm(["con", "add", "type", "wifi", "ifname", "*", "con-name", ssid, "ssid", ssid] + settings
+                       + (["802-11-wireless.hidden", "yes"] if hidden else []), timeout=20)
+        m = re.search(r"\(([0-9a-fA-F-]{36})\)", text)
+        uuid = m.group(1) if m else ""
+    if rc != 0:
+        return rc, text
+    return _nm(["--wait", "45", "con", "up"] + (["uuid", uuid] if uuid else ["id", ssid]), timeout=60)
 
 
 def net_place_new(ssid: str, backup: bool) -> str:

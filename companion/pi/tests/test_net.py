@@ -55,17 +55,26 @@ class NetTest(unittest.TestCase):
         b.NET_ON, b.NET_JOIN_GAP_S = True, 0.0
         b.NET["busy"], b.NET["last_join"] = "", 0.0
 
+        self.saved_rescan = b.NET_RESCAN_WAIT_S
+        b.NET_RESCAN_WAIT_S = 0.0
+        self.profiles = []          # net_saved rows for the explicit-join fallback
+
         def fake_nm(args, timeout=20.0):
             self.calls.append(list(args))
+            if "list" in args and "SSID,SECURITY" in args:
+                return 0, "\n".join(":".join(l.split(":")[1:2] + l.split(":")[3:]) for l in SCAN.splitlines())
             if "list" in args:
                 return 0, SCAN
             if "connect" in args:
                 return self.join_rc, self.join_out
+            if args[:2] == ["con", "add"]:
+                return 0, "Connection 'x' (0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0) successfully added."
             return 0, ""
         b._nm = fake_nm
 
     def tearDown(self):
         b = self.b
+        b.NET_RESCAN_WAIT_S = self.saved_rescan
         b.emit, b._nm, b.net_current, b.hello, b.shutil.which, b.NET_ON, b.NET_JOIN_GAP_S = self.saved
 
     def run_cmd(self, cmd):
@@ -85,6 +94,42 @@ class NetTest(unittest.TestCase):
         self.assertEqual(rows[0], {"s": "Example Home", "sig": 78, "sec": "WPA2", "on": True})
         self.assertEqual(rows[2]["sec"], "")                       # open
         self.assertEqual(rows[3]["sec"], "WPA1 WPA2")
+
+    def test_key_mgmt_missing_joins_with_security_set_outright(self):
+        """17 Dec 2026: nmcli's 'connect' gave "802-11-wireless-security.key-mgmt: property is missing"."""
+        b = self.b
+        self.join_rc, self.join_out = 4, ("Error: 802-11-wireless-security.key-mgmt: property is missing.")
+        saved_ns = b.net_saved
+        self.addCleanup(setattr, b, "net_saved", saved_ns)
+        b.net_saved = lambda: self.profiles
+        err = self.run_cmd({"c": "net", "v": "join", "ssid": "Example-5G", "psk": PASSWORD})
+        add = next(c for c in self.calls if c[:2] == ["con", "add"])
+        self.assertIn("sae", add)                      # Example-5G scans as WPA3 only
+        self.assertEqual(add[add.index("ssid") + 1], "Example-5G")
+        up = next(c for c in self.calls if "up" in c)
+        self.assertIn("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", up)
+        self.assertTrue(self.sent[-1]["ok"])
+        self.assertNotIn(PASSWORD, err)
+
+    def test_key_mgmt_missing_fixes_a_leftover_profile(self):
+        b = self.b
+        self.join_rc, self.join_out = 4, "Error: 802-11-wireless-security.key-mgmt: property is missing."
+        saved_ns = b.net_saved
+        self.addCleanup(setattr, b, "net_saved", saved_ns)
+        self.profiles = [{"id": "11111111-2222-3333-4444-555555555555", "s": "Example-5G", "pri": 0, "on": False, "backup": False}]
+        b.net_saved = lambda: self.profiles
+        self.run_cmd({"c": "net", "v": "join", "ssid": "Example-5G", "psk": PASSWORD})
+        self.assertFalse(any(c[:2] == ["con", "add"] for c in self.calls))
+        mod = next(c for c in self.calls if c[:2] == ["con", "modify"])
+        self.assertEqual(mod[3], "11111111-2222-3333-4444-555555555555")
+        self.assertIn("sae", mod)
+
+    def test_key_mgmt_for_scan_security(self):
+        km = self.b.net_key_mgmt
+        self.assertEqual(km("WPA2"), "wpa-psk")
+        self.assertEqual(km("WPA2 WPA3"), "wpa-psk")
+        self.assertEqual(km("WPA3"), "sae")
+        self.assertEqual(km(""), "wpa-psk")
 
     def test_scan_is_capped(self):
         many = "\n".join(f" :Net {i:02d}:{i}:WPA2" for i in range(40))
