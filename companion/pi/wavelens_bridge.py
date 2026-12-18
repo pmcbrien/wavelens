@@ -605,7 +605,7 @@ def emit(obj: dict) -> None:
             follow_hit(obj)
 
 
-CAPS = ["rf"]
+CAPS = ["rf", "listendev"]   # listendev: {"c":"listen","v":"dev","sn":…} moves listening to another dongle
 HUB: "spotters.Hub | None" = None     # started in main(); None under --plan / tests
 START_AT = time.time()
 
@@ -716,7 +716,8 @@ def hw_inventory() -> dict:
                 return {"rtl_433": "sensors", "rtl_power": "sweep", "rtl_fm": "listen", "rtl_tcp": "listen"}.get(
                     os.path.basename(tool), os.path.basename(tool) or "busy")
         return "free"
-    hw = {"rtl": [{"serial": sn, "role": role(sn)} for sn in rtls], "hackrf": hackrf, "esp32": esp}
+    hw = {"rtl": [{"serial": sn, "role": role(sn)} for sn in rtls], "hackrf": hackrf, "esp32": esp,
+          "listen_dev": LISTEN.get("dev") or ""}
     want = [d for d in [LISTEN.get("dev", "")] if d and d not in rtls]
     missing = []
     if want:
@@ -3234,15 +3235,15 @@ def feed_rtl_power(specs: "list[str]", device: str = "", dwell_s: int = 15, ppm:
         while True:
             if busy():
                 time.sleep(0.3); continue
-            if device and not device.isdigit() and device not in usb_rtl_serials():
+            if not rtl_on_bus(device, usb_rtl_serials()):
                 # off the bus: don't start rtl_power on it (it exits at once, for hours); the rescue and
                 # the hot-plug watch bring it back, and this resumes the moment it is
                 if not told:
-                    print(f"bridge: sweep on {device}: waiting for the dongle to come back on USB", file=sys.stderr)
+                    print(f"bridge: sweep on {device or 'RTL-SDR'}: waiting for the dongle to come back on USB", file=sys.stderr)
                     told = True
                 time.sleep(2); continue
             if told:
-                print(f"bridge: sweep on {device}: dongle is back; sweeping", file=sys.stderr)
+                print(f"bridge: sweep on {device or 'RTL-SDR'}: dongle is back; sweeping", file=sys.stderr)
             return
     configured = list(specs)
     changed = lambda key: tuple(sweep_ranges(configured)) != key    # a band scan started or ended
@@ -3330,6 +3331,23 @@ def usb_rtl_serials() -> "list[str]":
         except OSError:
             continue
     return out
+
+
+def rtl_on_bus(dev: str, serials: "list[str]") -> bool:
+    """Is the dongle a radio tool would be given (-d dev) on the bus now? dev is a serial, or an index
+    ("0", "1") when the dongle has no unique serial. Many serials are all digits (00000001, 97685945),
+    so only a short number is read as an index: before this, an all-digit serial was never checked and
+    rtl_power was started on a missing dongle over and over (Pi log, 16 Dec 2026)."""
+    if not dev:
+        return bool(serials)
+    if dev.isdigit() and len(dev) <= 2:
+        return int(dev) < len(serials)
+    return dev in serials
+
+
+def short_sn(sn: str) -> str:
+    """A serial as people read it off the label: the last four digits."""
+    return ("…" + sn[-4:]) if len(sn) > 4 else (sn or "?")
 
 
 def usb_rtl_addresses() -> "dict[str, str]":
@@ -4419,6 +4437,12 @@ def cc_hunt(first: list) -> None:
                         old.append((LISTEN["mhz"], 99.0))          # the one we're on outranks a remembered one
                     here = old
                     stale_bands.append(label)
+                elif cc_locked_in(lo, hi) and all(abs(LISTEN["mhz"] - m) > 0.02 for m, _ in here):
+                    # The sweep's dongle didn't hear the system the listening dongle is synced to (another
+                    # antenna, another dongle). Its passes are not evidence against a decoder that has sync:
+                    # without this, a locked, busy P25 system was dropped for whatever else was steady in the
+                    # band (the bench Pi, 17 Dec 2026: off 172.8025 onto an unlisted 160.0000 at +19 dB).
+                    here = here + [(LISTEN["mhz"], 99.0)]
                 here = [(m, lvl) for m, lvl in here if all(abs(m - f) > 0.02 for f, _ in found)]
                 print(f"bridge: control-channel hunt: {label} (sweep, {n} passes{', kept from last hunt' if n < 3 else ''}): {len(here)} steady"
                       + (" — " + ", ".join(f"{m:.4f} (+{l:.0f} dB)" for m, l in sorted(here, key=lambda c: -c[1])[:4]) if here else ""),
@@ -4618,6 +4642,12 @@ def cc_hunt(first: list) -> None:
 
 
 HUNT_FROM_SWEEP_S = 75.0    # how long the hunt waits for the sweep to have passed the trunking bands three times
+
+
+def cc_locked_in(lo_mhz: float, hi_mhz: float) -> bool:
+    """Is the listening decoder following a trunked system in [lo, hi) and has it found sync there?"""
+    return (LISTEN["proc"] is not None and LISTEN["mode"] in TRUNK_MODES and bool(LISTEN["detected"])
+            and lo_mhz <= LISTEN["mhz"] < hi_mhz)
 
 
 def sweep_steady(lo_mhz: float, hi_mhz: float, now: float):
@@ -5694,6 +5724,16 @@ DONGLE_BUSY_RE = re.compile(r"(?i)usb_claim_interface|device or resource busy|er
 OP25_BUSY_TRIES = 3            # starts refused because the dongle is still held, before that counts as a failure
 
 
+DONGLE_GONE_RE = re.compile(r"(?i)get_gain_names|no supported devices|no matching devices|failed to open rtlsdr|"
+                            r"usb_open error|libusb_error_no_device")
+
+
+def dongle_gone(lines) -> bool:
+    """A radio tool's last lines say there was no dongle to open (APCO25's source comes back None and rx.py
+    stops at get_gain_names; rtl_* say no supported devices)."""
+    return any(DONGLE_GONE_RE.search(ln or "") for ln in lines)
+
+
 def dongle_busy(lines) -> bool:
     """A radio tool's last lines say the dongle was still open in another program (usb_claim_interface -6)."""
     return any(DONGLE_BUSY_RE.search(ln or "") for ln in lines)
@@ -5760,6 +5800,11 @@ def start_op25(mhz: float, mode: str, gen: int, blocked: tuple, held: int = 0, b
         if LISTEN["gen"] != gen:
             return None
         return start_op25(mhz, mode, gen, blocked, held, busy_tries + 1)
+    if dongle_gone(p.err_log):
+        # The dongle went away as the decoder opened it: not the decoder's fault, so no bench; dsd-fme
+        # finds the same and the listen ends with a "not found" the app can show.
+        print(f"bridge: listen: APCO25 decoder found no RTL-SDR {dev} on USB", file=sys.stderr)
+        return None
     OP25["fails"] += 1
     OP25["fell_back"] = True
     if OP25["fails"] >= 3:
@@ -6097,8 +6142,78 @@ def serve_listen(req: tuple, gen: int) -> None:
         LISTEN["starting"] = False
 
 
+def listen_dongle_info(serials: "list[str]", roles: "dict[str, str] | None" = None) -> "dict | None":
+    """The listening dongle is not on the bus: which one, and what else is there to listen with instead
+    (each with its job now). None while it is there. Sent to the app as "dongle" on a status, so it can
+    say so plainly and offer another dongle, instead of only "not listening"."""
+    dev = LISTEN.get("dev") or ""
+    if rtl_on_bus(dev, serials):
+        return None
+    roles = roles or {}
+    def job(sn: str) -> str:
+        if sn in roles:
+            return roles[sn]
+        if sn == AUTO.get("rtl433"):
+            return "sensors"
+        return "sweep" if any(sn in d for d in SWEEP_DEVS) else "free"
+    others = [{"serial": sn, "role": job(sn)} for sn in serials if sn and sn != dev]
+    return {"missing": dev or "0", "others": others}
+
+
+def listen_move(sn: str, serials: "list[str]") -> str:
+    """Listen with RTL-SDR sn from now on (it must be on the bus). Returns what to tell the app."""
+    if not sn or sn not in serials:
+        return f"RTL-SDR {short_sn(sn)} isn't on the Pi's USB: nothing changed"
+    old = LISTEN.get("dev") or ""
+    if sn == old:
+        return f"already listening with RTL-SDR {short_sn(sn)}"
+    if old and old not in serials:
+        AUTO["listen_home"] = old            # give it back when it returns (hotplug_step)
+    LISTEN["dev"] = sn
+    if "listen" not in CAPS:
+        CAPS.extend(["listen", "trunk"])
+    op25_unbench("listening moved to another dongle")
+    print(f"bridge: listen: moved to RTL-SDR {sn} (asked by the app)", file=sys.stderr)
+    with LISTEN_CV:
+        if LISTEN["req"] is not None:        # a listen waiting for the missing dongle starts on this one
+            LISTEN["gen"] += 1
+            LISTEN_CV.notify()
+    hello()
+    return f"listening with RTL-SDR {short_sn(sn)} now" + (f"; {short_sn(old)} gets it back when it returns"
+                                                            if AUTO.get("listen_home") == old and old else "")
+
+
+def listen_wait_dongle(gen: int, look=None, sleep=time.sleep) -> bool:
+    """Before a listen opens its dongle: if the dongle isn't on USB, say so once (with the dongles that are,
+    for the app's "use another dongle") and wait for it, or for the app to move listening elsewhere, or for
+    the listen to be replaced. Starting the decoder on a missing dongle crashed it (APCO25's rx.py:
+    AttributeError 'NoneType' get_gain_names) and fell through to dsd-fme, which failed the same way.
+    True when there is a dongle to listen with; False when the listen was replaced while waiting."""
+    look = look or usb_rtl_serials
+    said = ""
+    while LISTEN["gen"] == gen:
+        info = listen_dongle_info(look())
+        if info is None:
+            if said:
+                print(f"bridge: listen: RTL-SDR {LISTEN['dev'] or '0'} is on USB; listening", file=sys.stderr)
+            return True
+        if said != info["missing"]:
+            said = info["missing"]
+            n = len(info["others"])
+            msg = (f"listening dongle RTL-SDR {short_sn(said)} isn't on USB"
+                   + (f"; {n} other dongle{'s' if n != 1 else ''} could listen instead" if n else
+                      ": reseat it or use a powered hub; listening starts when it's back"))
+            print(f"bridge: listen: RTL-SDR {said} is not on USB; waiting for it", file=sys.stderr)
+            emit({"t": "status", "msg": msg, "band": state["band"], "mode": state["mode"],
+                  "listen": "off", "dongle": info})
+        sleep(2.0)
+    return False
+
+
 def _serve_listen(req: tuple, gen: int) -> None:
     mhz, mode, sq = req
+    if not listen_wait_dongle(gen):
+        return
     if mode == "trunkm":
         return serve_smartnet(mhz, sq, gen)
     dev = f" -d {shlex.quote(LISTEN['dev'])}" if LISTEN["dev"] else ""
@@ -7508,6 +7623,12 @@ def run_peripheral(name: str) -> None:
         elif c == "pages":
             LISTEN["pages"] = bool(cmd.get("v", True))
             emit({"t": "status", "msg": "pager decoding " + ("on" if LISTEN["pages"] else "off"), "band": state["band"], "mode": state["mode"]})
+        elif c == "listen" and str(cmd.get("v") or "") == "dev":
+            # {"c":"listen","v":"dev","sn":"97685945"}: the app's "use another dongle" (the listening one is
+            # off the bus, or the user picked one). Same as hotplug moving it: the old one gets listening back
+            # when it returns, and a sweep on the new one pauses while it listens.
+            emit({"t": "status", "msg": listen_move(str(cmd.get("sn") or ""), usb_rtl_serials()),
+                  "band": state["band"], "mode": state["mode"]})
         elif c == "listen":
             if "listen" not in CAPS:
                 emit({"t": "status", "msg": "no RTL-SDR to listen with (add --rtl-power …@SERIAL or --listen-device)",
