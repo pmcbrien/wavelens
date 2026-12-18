@@ -37,6 +37,7 @@
 #include <Update.h>
 #include "freertos/semphr.h"
 #include <Preferences.h>
+#include "hop_plan.h"
 
 static void candAdd(float mhz);               // a carrier the spectrum sweep found: Follow may tune it (SA818)
 static void subghzInit();
@@ -142,6 +143,7 @@ static uint32_t blinkUntil = 0;
 static uint8_t  chList[48];   // 13 at 2.4 GHz + 25 at 5 GHz on a C5
 static uint8_t  chCount = 0;
 static uint8_t  chIdx = 0;
+static HopPlan  hopPlan;      // hopping: the common channels more often than the rest (hop_plan.h)
 static uint32_t lastHop = 0;
 static uint8_t  curCh = 1;
 
@@ -401,6 +403,7 @@ static void applyChannels() {
     if (chCount == 0) { memcpy(chList, CH_24, sizeof CH_24); chCount = sizeof CH_24; }
   }
   chIdx = 0;
+  hopPlan.build(chList, chCount);
   if (!tuneUntil) setChannel(chList[0]);        // tuned: the new plan starts when the tune ends
 }
 
@@ -481,7 +484,11 @@ static void wifiTick(uint32_t now) {
   if (chCount <= 1) return;
   if (now - lastHop < HOP_MS) return;
   lastHop = now;
-  chIdx = (chIdx + 1) % chCount;
+  if (hopping) {                                // weighted: 1, 6, 11 and the 5 GHz primaries come round far sooner
+    uint8_t c = hopPlan.next();
+    if (c) { setChannel(c); return; }
+  }
+  chIdx = (chIdx + 1) % chCount;                // a list the owner parked it on: walked in order
   setChannel(chList[chIdx]);
 }
 
@@ -549,6 +556,15 @@ static void bleScanStart() {
 static void applyMode() {
   NimBLEScan* s = NimBLEDevice::getScan();
   bool want = !(mode == M_WIFI || mode == M_RF);
+  // Bluetooth-only: no Wi-Fi sniffer to leave air time for, so Bluetooth listens (almost) all the time, as it
+  // did before the sniffer shared the radio. Otherwise 60% (see bleScanStart).
+  static uint16_t bleWindow = 60;
+  uint16_t w = mode == M_BLE ? 99 : 60;
+  if (w != bleWindow) {
+    bleWindow = w;
+    if (s->isScanning()) s->stop();
+    s->setWindow(w);
+  }
   if (want && !s->isScanning()) s->start(0, false, true);
   else if (!want && s->isScanning()) s->stop();
   esp_wifi_set_promiscuous(wifiWanted());
