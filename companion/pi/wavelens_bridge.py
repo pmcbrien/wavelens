@@ -1947,6 +1947,20 @@ def licensed_label(mhz: float, tol_khz: float):
         if lic:
             return lic
     return FCC.label(mhz, tol_khz=tol_khz) if FCC else None
+
+
+def licensed_centre(mhz: float, tol_khz: float = 6.25) -> "float | None":
+    """The exact frequency a licence (the owner's list, RadioReference or the licence pack) gives for a carrier
+    the sweep placed at mhz, when one lies within half a 12.5 kHz channel; None otherwise. A sweep bin puts a
+    control channel on its 2.5 kHz grid (166.8375 read as 166.8400); the licence says where it really is."""
+    lic = licensed_label(mhz, tol_khz)
+    try:
+        centre = float(((lic or (None, None, None, {}))[3] or {}).get("lic_mhz") or 0)
+    except (TypeError, ValueError):
+        return None
+    return round(centre, 5) if centre and abs(centre - mhz) <= tol_khz / 1000.0 + 1e-9 else None
+
+
 HACKRF_ON = False
 
 
@@ -4539,6 +4553,8 @@ def cc_hunt(first: list) -> None:
                 heard = [fq for f2, _ in found for fq in ctrl if abs(fq - f2) <= 0.0065]
                 prim = [fq for fq, fl in row["_freqs"] if fl and fl != "a"]
                 m = (heard or prim or ctrl)[0]
+        if not cc and row is None:
+            m = licensed_centre(m) or m       # no list entry: a licence still says the exact channel
         if row is not None and row.get("Mode") == "ltr":
             continue
         # One entry per site: a site's voice channels are steady carriers too (busy systems keep several

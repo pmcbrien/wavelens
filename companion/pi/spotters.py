@@ -60,11 +60,13 @@ STALE_S = 30.0              # no line for this long: say so in the status list
 
 def port_label(by_path_name: str) -> str:
     """'platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0-port0' -> 'USB 1.3' (the socket people see)."""
-    try:
-        part = by_path_name.split("-usb-")[1].split(":")[1]
-        return "USB " + part
-    except IndexError:
-        return by_path_name[-20:]
+    for marker in ("-usb-", "-usbv2-"):      # newer udev (Debian 13) adds a second, "usbv2" name for the same port
+        if marker in by_path_name:
+            try:
+                return "USB " + by_path_name.split(marker)[1].split(":")[1]
+            except IndexError:
+                break
+    return by_path_name[-20:]
 
 
 def tty_vidpid(tty: str) -> "tuple[str, str] | None":
@@ -80,15 +82,24 @@ def tty_vidpid(tty: str) -> "tuple[str, str] | None":
 
 
 def discover() -> "dict[str, str]":
-    """{unit id (by-path name): /dev/ttyX} for every ESP32-looking USB-serial port."""
-    found = {}
+    """{unit id (by-path name): /dev/ttyX} for every ESP32-looking USB-serial port, one entry per port.
+
+    Newer udev (Debian 13 "trixie") makes two by-path links for one serial port, "...-usb-0:1.3:1.0-port0"
+    and "...-usbv2-0:1.3:1.0-port0". Read as two units, both opened the same /dev/ttyUSB0, took each
+    other's lines and both sat at "waiting for the board". One board is one unit: the classic "-usb-"
+    name is kept (spotters.json roles are saved under it), the v2 name only when it is the only one."""
+    by_dev = {}
     for link in sorted(glob.glob(os.path.join(BY_PATH, "*"))):
         dev = os.path.realpath(link)
         if not (os.path.basename(dev).startswith("ttyUSB") or os.path.basename(dev).startswith("ttyACM")):
             continue
-        if tty_vidpid(dev) in ESP_IDS:
-            found[os.path.basename(link)] = dev
-    return found
+        if tty_vidpid(dev) not in ESP_IDS:
+            continue
+        name = os.path.basename(link)
+        have = by_dev.get(dev)
+        if have is None or ("-usbv2-" in have and "-usbv2-" not in name):
+            by_dev[dev] = name
+    return {name: dev for dev, name in by_dev.items()}
 
 
 def bearing(levels: "dict[str, float]", mounts: "dict[str, int]"):
@@ -374,7 +385,7 @@ class Unit:
 
     def info(self) -> dict:
         age = time.time() - self.last if self.last else None
-        return {"u": self.label(), "id": self.uid, "name": self.name, "ver": self.ver, "role": self.role,
+        return {"u": self.label(), "id": self.uid, "name": self.name, "ver": self.ver, "chip": self.chip, "role": self.role,
                 "role_label": role_label(self.role), "auto": self.uid not in self.hub.chosen,
                 "hosted": self.hosted, "ok": bool(self.hosted and age is not None and age < STALE_S),
                 "hits": self.hits, "msg": self.msg, "face": self.face, "df": "df" in self.caps,

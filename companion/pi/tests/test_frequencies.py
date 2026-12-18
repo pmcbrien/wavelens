@@ -274,6 +274,32 @@ class Formats(unittest.TestCase):
         self.assertIn("'=1+1", freqdb.export([chan("=1+1")], "chirp"))
 
 
+PACK = {"format": "wavelens-fcc-local/1", "source": "public licence records", "entries": [
+    {"mhz": 166.84, "mhz_hi": None, "bw_khz": 12.5, "call": "LIC-0001", "name": "Example Engineering Pty Ltd",
+     "service_label": "Land Mobile", "agency": "Utility", "place": "Example Hill, QLD"},
+    {"mhz": 166.84, "mhz_hi": None, "call": "LIC-0002", "name": "Second Holder", "service_label": "Land Mobile"},
+    {"mhz": 469.7125, "call": "", "name": "", "service_label": "Land Mobile"},
+    {"mhz": 400.0, "mhz_hi": 403.0, "call": "LIC-0003", "name": "A Band Holder"}]}
+
+
+class LicencePack(unittest.TestCase):
+    def test_a_licence_pack_is_read_as_channels_to_rename(self):
+        data = json.dumps(PACK).encode()
+        self.assertEqual(freqdb.detect_format(data), "licencepack")
+        got = freqdb.parse_import(data)
+        self.assertEqual(got["format"], "licencepack")
+        names = [(c["freq_hz"], c["name"], c.get("group")) for c in got["channels"]]
+        self.assertEqual(names[0], (166840000, "Example Engineering Pty Ltd", "Utility"))
+        self.assertEqual(got["repeats"], 1)                      # the second holder of 166.84 comes in once
+        self.assertEqual(names[1][1], "Licensed carrier")       # no name, no call sign
+        self.assertEqual(len(got["channels"]), 2)               # the 3 MHz range is a band, not a channel
+        self.assertIn("LIC-0001", got["channels"][0]["notes"])
+
+    def test_other_json_is_still_refused(self):
+        with self.assertRaises(ValueError):
+            freqdb.parse_import(b'{"entries": [{"x": 1}]}')
+
+
 class BridgeSide(Tmp):
     def lookup(self):
         look = freqdb.Lookup(self.path)
@@ -464,6 +490,44 @@ class AdminPages(Tmp):
         self.assertIn("2 added, 0 overwritten, 1 already in your list", page)
         self.assertEqual(sorted(c["name"] for c in self.channels()), ["DCSCH", "Mine", "SIMPLX"])
         self.assertIn("expired", self.follow(self.post(do="import_apply", mode="add"))[2])   # one use
+
+    def area_folder(self, rr=None, pack=None):
+        area_dir = os.path.join(self.tmp.name, "area")
+        self.saved_area = (self.admin.AREA_DIR, self.admin.RR_DIR)
+        self.addCleanup(lambda: setattr(self.admin, "AREA_DIR", self.saved_area[0]) or setattr(self.admin, "RR_DIR", self.saved_area[1]))
+        self.admin.AREA_DIR, self.admin.RR_DIR = area_dir, os.path.join(area_dir, "rr")
+        os.makedirs(self.admin.RR_DIR)
+        for name, text_ in (rr or {}).items():
+            with open(os.path.join(self.admin.RR_DIR, name), "w", encoding="utf-8") as f:
+                f.write(text_)
+        if pack is not None:
+            with open(os.path.join(area_dir, "licences-uploaded.json"), "w", encoding="utf-8") as f:
+                json.dump(pack, f)
+
+    def test_an_empty_list_points_at_the_area_pages_channels_and_brings_them_in(self):
+        sites = "System,SID,Counties,RFSS,Site Dec,Site Hex,Site NAC,Description,County Name,Lat,Lon,Range,Frequencies\n"
+        self.area_folder(rr={"county.csv": RR, "sites.csv": sites}, pack=PACK)
+        page = self.ask("GET", "/frequencies")[2]
+        self.assertIn("Your channels are on the Area page", page)
+        self.assertIn("1 RadioReference export and a licence pack of 4 frequencies", page)
+        _, _, page = self.follow(self.post(do="from_area"))
+        self.assertIn("county.csv (2)", page)
+        self.assertIn("licence pack (2)", page)
+        self.assertEqual(self.channels(), [])                                   # nothing until Import
+        self.follow(self.post(do="import_apply", mode="add"))
+        got = {c["freq_hz"]: c["name"] for c in self.channels()}
+        self.assertEqual(got, {151040000: "Example Roads", 155475000: "EXSO Disp", 166840000: "Example Engineering Pty Ltd",
+                               469712500: "Licensed carrier"})
+        self.assertNotIn("Your channels are on the Area page", self.ask("GET", "/frequencies")[2])   # quieter once it has channels
+
+    def test_no_area_data_means_no_card_and_a_plain_message(self):
+        self.area_folder()
+        self.assertNotIn("Bring them into this list", self.ask("GET", "/frequencies")[2])
+        self.assertIn("no RadioReference frequency exports", self.follow(self.post(do="from_area"))[2])
+
+    def test_the_licence_pack_file_can_be_imported_on_its_own(self):
+        _, _, page = self.follow(self.upload(json.dumps(PACK)))
+        self.assertIn("read as Wavelens licence pack", page)
 
     def test_a_file_that_is_not_a_list_is_refused_plainly(self):
         self.assertIn("Not imported", self.follow(self.upload("just some words"))[2])

@@ -17,6 +17,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import spotters  # noqa: E402
 
+REAL_DISCOVER = spotters.discover            # some tests swap in fake ports
+
 
 class FakeBoard:
     """Answers like the firmware: '@'-prefixed JSON lines once hosted, applies mode/ch, can emit hits."""
@@ -141,6 +143,7 @@ class HubTest(unittest.TestCase):
         info = {i["u"]: i for i in self.hub.info()}
         self.assertTrue(info["USB 1.1"]["hosted"] and info["USB 1.1"]["auto"])
         self.assertEqual(info["USB 1.2"]["role_label"], "Wi-Fi ch 1, 6, 11")
+        self.assertEqual(info["USB 1.1"]["chip"], "esp32s3")      # from the board's hello: the Spotter page names it
 
     def test_owner_role_persists_and_auto_returns(self):
         self.assertTrue(wait(lambda: self.a.hosted and self.b.hosted))
@@ -228,6 +231,36 @@ class PlanTest(unittest.TestCase):
 
     def test_port_label(self):
         self.assertEqual(spotters.port_label("platform-fd500000.pcie-pci-0000:01:00.0-usb-0:1.3:1.0-port0"), "USB 1.3")
+        self.assertEqual(spotters.port_label("platform-xhci-hcd.0-usbv2-0:1:1.0-port0"), "USB 1")
+
+    def test_chip_is_reported_and_labelled(self):
+        """The Spotter page names the chip the board reports in its hello, so nobody has to open the case."""
+        import wavelens_admin as admin
+        self.assertEqual(admin.chip_label("esp32s3"), "ESP32-S3 chip")
+        self.assertEqual(admin.chip_label("esp32"), "ESP32 chip")
+        self.assertEqual(admin.chip_label(""), "")
+        self.assertEqual(admin.chip_label("<b>"), "")
+
+    def test_one_board_with_two_by_path_names_is_one_unit(self):
+        """Debian 13's udev links one serial port twice (-usb- and -usbv2-): that is one Spotter, not two
+        units fighting over the same tty and both 'waiting for the board'."""
+        d, devs = tempfile.mkdtemp(), tempfile.mkdtemp()
+        tty = os.path.join(devs, "ttyUSB0")
+        open(tty, "w").close()
+        other = os.path.join(devs, "ttyUSB1")
+        open(other, "w").close()
+        names = {"platform-xhci-hcd.0-usb-0:1:1.0-port0": tty, "platform-xhci-hcd.0-usbv2-0:1:1.0-port0": tty,
+                 "platform-xhci-hcd.1-usbv2-0:2:1.0-port0": other}     # a v2 name alone still counts
+        for n, target in names.items():
+            os.symlink(target, os.path.join(d, n))
+        saved = spotters.BY_PATH, spotters.tty_vidpid
+        spotters.BY_PATH, spotters.tty_vidpid = d, lambda dev: ("10c4", "ea60")
+        try:
+            got = REAL_DISCOVER()
+        finally:
+            spotters.BY_PATH, spotters.tty_vidpid = saved
+        self.assertEqual(got, {"platform-xhci-hcd.0-usb-0:1:1.0-port0": os.path.realpath(tty),
+                               "platform-xhci-hcd.1-usbv2-0:2:1.0-port0": os.path.realpath(other)})
 
     def test_role_commands(self):
         self.assertEqual(spotters.role_commands("wifi:1,6,11")[1], {"c": "ch", "v": [1, 6, 11]})

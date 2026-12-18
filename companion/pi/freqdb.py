@@ -476,7 +476,7 @@ def merge(doc: dict, incoming: list, mode: str = "add") -> dict:
 
 IMPORT_FORMATS = {"wavelens": "Wavelens frequency list (JSON)", "csv": "Plain CSV", "chirp": "CHIRP CSV",
                   "gqrx": "Gqrx bookmarks", "sdrpp": "SDR++ frequency manager (JSON)",
-                  "radioreference": "RadioReference CSV export"}
+                  "radioreference": "RadioReference CSV export", "licencepack": "Wavelens licence pack (JSON)"}
 EXPORT_FORMATS = {"wavelens": ("Wavelens frequency list (JSON)", "wavelens-frequencies.json", "application/json"),
                   "csv": ("Plain CSV (opens in any spreadsheet)", "wavelens-frequencies.csv", "text/csv"),
                   "chirp": ("CHIRP CSV (radio programming tools)", "wavelens-chirp.csv", "text/csv"),
@@ -515,6 +515,9 @@ def detect_format(data: bytes) -> str:
             return "wavelens"
         if isinstance(doc, dict) and ("bookmarks" in doc or "lists" in doc):
             return "sdrpp"
+        if isinstance(doc, dict) and isinstance(doc.get("entries"), list) and \
+                any(isinstance(e, dict) and "mhz" in e for e in doc["entries"][:50]):
+            return "licencepack"
         return ""
     first = next((l for l in head.splitlines() if l.strip()), "")
     cols = [c.strip().strip('"').lower() for c in first.split(",")]
@@ -675,8 +678,30 @@ def _parse_radioreference(data):
         yield raw, name
 
 
+def _parse_licencepack(data):
+    """A licence pack (the Area page's licence file, or the area's downloaded one): one channel per licensed
+    frequency, named after the licensee so the owner can rename it. A range (mhz_hi wider than a channel) is a
+    band, not a channel, and is left out; each entry's call sign or licence number goes in the notes. The same
+    frequency licensed to several holders comes in once (the first holder), as any repeat does."""
+    doc = json.loads(data.decode("utf-8-sig"))
+    for e in doc.get("entries") or []:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("name") or e.get("call") or "Licensed carrier")
+        lo, hi = e.get("mhz"), e.get("mhz_hi")
+        if isinstance(hi, (int, float)) and isinstance(lo, (int, float)) and hi - lo > 0.025:
+            continue
+        raw = {"name": name, "freq_hz": f"{lo} MHz", "mode": "auto",
+               "group": str(e.get("agency") or e.get("service_label") or ""),
+               "notes": " · ".join(x for x in (str(e.get("call") or ""), str(e.get("place") or "")) if x)}
+        if isinstance(e.get("bw_khz"), (int, float)) and 3 <= e["bw_khz"] <= 200:
+            raw["bandwidth_hz"] = str(int(e["bw_khz"] * 1000))
+        yield raw, name
+
+
 _PARSERS = {"wavelens": _parse_wavelens, "csv": _parse_csv, "chirp": _parse_chirp, "gqrx": _parse_gqrx,
-            "sdrpp": _parse_sdrpp, "radioreference": _parse_radioreference}
+            "sdrpp": _parse_sdrpp, "radioreference": _parse_radioreference,
+            "licencepack": _parse_licencepack}
 
 
 def parse_import(data: bytes, fmt: str = "") -> dict:

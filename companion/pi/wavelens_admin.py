@@ -75,6 +75,15 @@ FW_VERSION = os.path.join(FW_DIR, "VERSION")
 FW_URL = "https://github.com/pmcbrien/wavelens/releases/download/firmware/wavelens-esp32.bin"
 # one app image per chip; FW_BIN (classic ESP32) is the one every release has
 FW_CHIPS = ("esp32", "esp32s3", "esp32c3", "esp32c5", "esp32c6")
+
+
+def chip_label(chip: str) -> str:
+    """'esp32s3' (as a Spotter reports itself) -> 'ESP32-S3 chip', for the Spotter page; '' when unknown."""
+    c = "".join(ch for ch in str(chip).lower() if ch.isalnum())
+    if not c.startswith("esp32"):
+        return ""
+    rest = c[5:].upper()
+    return ("ESP32-" + rest if rest else "ESP32") + " chip"
 # module builds: optional in a release (CI drops one that doesn't build or doesn't fit), so never required
 FW_EXTRAS = ("esp32c5-cc1101",)
 # The C5 + CC1101 build has its own partition table (ota_nofs.csv) with 0x1F0000 app slots; nothing else uses it.
@@ -890,6 +899,69 @@ def lic_info():
         where += f" · {a['radius_km']:g} km" if isinstance(a["radius_km"], (int, float)) else ""
     return {"entries": len(es), "licensees": len({e.get("name") or e.get("call") for e in es}),
             "source": str(d.get("source") or ""), "area": where.strip(" ·"), "size": st.st_size, "mtime": st.st_mtime}
+
+
+def downloaded_pack_info():
+    """{"entries": n} for the licence pack the area download wrote (fcc-local.json), counted from area.json so a
+    page load never parses a file of tens of MB; None when there is none."""
+    try:
+        if not stat.S_ISREG(os.lstat(os.path.join(AREA_DIR, "fcc-local.json")).st_mode):
+            return None
+    except OSError:
+        return None
+    return {"entries": int((read_json(AREA_FILE) or {}).get("licences") or 0)}
+
+
+def area_channels():
+    """What the Area page holds that can become Frequencies-list channels: the owner's RadioReference frequency
+    exports (county, statewide, nationwide; trunked sites and talkgroups are not channels) and the licence pack
+    in use (the uploaded one, else the downloaded one). Returns {"channels", "problems", "repeats", "sources"}
+    in parse_import's shape, or None when the Area page holds nothing of the kind. Read only: nothing changes
+    until the owner presses Import on the check page."""
+    if freqdb is None:
+        return None
+    chans, problems, sources, seen, repeats = [], [], [], set(), 0
+
+    def take(data, fmt, label):
+        nonlocal repeats
+        try:
+            got = freqdb.parse_import(data, fmt)
+        except ValueError as e:
+            problems.append(f"{label}: {e}")
+            return
+        sources.append(f"{label} ({len(got['channels'])})")
+        problems.extend(f"{label}: {p}" for p in got["problems"][:50])
+        repeats += got["repeats"]
+        for c in got["channels"]:
+            k = freqdb.dedupe_key(c)
+            if k in seen:
+                repeats += 1
+                continue
+            seen.add(k)
+            chans.append(c)
+
+    for r in rr_list():                    # most local first, as the bridge reads them
+        if r["kind"] not in (1, 2, 3):
+            continue
+        try:
+            with open(os.path.join(RR_DIR, r["name"]), "rb") as f:
+                take(f.read(MAX_RR_FILE), "radioreference", r["name"])
+        except OSError:
+            continue
+    for name in ("licences-uploaded.json", "fcc-local.json"):
+        path = os.path.join(AREA_DIR, name)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            with open(path, "rb") as f:
+                data = f.read(MAX_LIC_FILE + 1)
+        except OSError:
+            continue
+        take(data, "licencepack", "licence pack")
+        break
+    if not sources:
+        return None
+    return {"channels": chans[:freqdb.MAX_CHANNELS], "problems": problems[:200], "repeats": repeats, "sources": sources}
 
 
 def lic_save(name, data):
@@ -1925,7 +1997,7 @@ DIAGRAM_JS = r"""
       var st=u.kind==='rtl'?(/not used|idle/.test(u.role||'')?'warn':'ok'):u.kind==='esp32'?(u.ok===false?'warn':'ok'):'info';
       R.push({t:(u.label||u.product||u.id),icon:{rtl:'📡',hackrf:'📡',esp32:'🛰',gps:'🧭',wifi:'📶'}[u.kind]||'🔧',st:st,
               l:[u.role||u.product||'',u.serial?'Serial '+u.serial:'', 'Port '+u.port+' · bus '+u.bus+' dev '+u.dev,
-                 (u.speed?u.speed+' Mb/s · ':'')+u.ma+' mA'+(u.tty.length?' · /dev/'+u.tty.join(' /dev/'):''), u.ver?'Firmware '+u.ver:''],
+                 (u.speed?u.speed+' Mb/s · ':'')+u.ma+' mA'+((u.tty||[]).length?' · /dev/'+(u.tty||[]).join(' /dev/'):''), u.ver?'Firmware '+u.ver:''],
               edge:speedLabel(u.speed)+' · '+u.port, full:u});
     });
     if(!R.length) R.push({t:'No USB radios',icon:'⚠',st:'bad',dash:true,l:['Plug the RTL-SDR dongles in'],edge:'USB'});
@@ -1994,14 +2066,18 @@ DIAGRAM_JS = r"""
     var at=document.getElementById('dg-at'); if(at) at.textContent='updated '+new Date(d.at*1000).toLocaleTimeString();
     var tb=document.getElementById('usb-table');
     if(tb){ tb.innerHTML='<tr><th>Device</th><th>Port · bus/dev</th><th>ID · serial</th><th>Speed · power</th><th>Doing</th></tr>'+
-      (d.usb||[]).map(function(u){return '<tr><td>'+esc(u.label||u.product||u.kind)+'<br><span class="mut">'+esc(u.maker+' '+u.product)+'</span></td><td>'+esc(u.port)+'<br><span class="mut">'+esc(u.bus+'/'+u.dev)+'</span></td><td>'+esc(u.id)+'<br><span class="mut">'+esc(u.serial||'—')+'</span></td><td>'+esc(u.speed)+' Mb/s<br><span class="mut">'+esc(u.ma)+' mA'+(u.tty.length?' · '+esc(u.tty.join(' ')):'')+'</span></td><td>'+esc(u.role||u.driver||'—')+'</td></tr>';}).join(''); }
+      (d.usb||[]).map(function(u){return '<tr><td>'+esc(u.label||u.product||u.kind)+'<br><span class="mut">'+esc(u.maker+' '+u.product)+'</span></td><td>'+esc(u.port)+'<br><span class="mut">'+esc(u.bus+'/'+u.dev)+'</span></td><td>'+esc(u.id)+'<br><span class="mut">'+esc(u.serial||'—')+'</span></td><td>'+esc(u.speed)+' Mb/s<br><span class="mut">'+esc(u.ma)+' mA'+((u.tty||[]).length?' · '+esc((u.tty||[]).join(' ')):'')+'</span></td><td>'+esc(u.role||u.driver||'—')+'</td></tr>';}).join(''); }
     var rt=document.getElementById('rail-table');
     if(rt){ var r=d.sys.rails||{}, ks=Object.keys(r).sort();
       rt.innerHTML=ks.length?'<tr><th>Rail</th><th>Voltage</th><th>Current</th></tr>'+ks.map(function(k){return '<tr><td>'+esc(k)+'</td><td>'+(r[k].V!=null?r[k].V.toFixed(3)+' V':'—')+'</td><td>'+(r[k].A!=null?(r[k].A*1000).toFixed(0)+' mA':'—')+'</td></tr>';}).join(''):'<tr><td class="mut">This Pi does not report its rails.</td></tr>'; }
   }
   var last=null;
-  function tick(){ fetch('/api/devices',{credentials:'same-origin',cache:'no-store'}).then(function(r){return r.json();}).then(function(d){last=d;draw(d);}).catch(function(){
-    var at=document.getElementById('dg-at'); if(at) at.textContent='not updating — is the Pi still on?'; }); }
+  function say(t){ var at=document.getElementById('dg-at'); if(at) at.textContent=t; }
+  function tick(){ fetch('/api/devices',{credentials:'same-origin',cache:'no-store'}).then(function(r){if(!r.ok) throw new Error('HTTP '+r.status);return r.json();}).then(function(d){
+      last=d;
+      // a drawing slip is not the Pi going away: say so plainly and keep polling
+      try{ draw(d); }catch(e){ if(window.console) console.error(e); say('the Pi answered, but part of this page could not be drawn'); }
+    }).catch(function(){ say('not updating — is the Pi still on?'); }); }
   tick(); setInterval(tick,5000); window.addEventListener('resize',function(){ if(last) draw(last); });
 })();
 </script>"""
@@ -2753,6 +2829,8 @@ removing restarts the bridge for a few seconds. The file stays on this Scanner (
 <p class="note">The CSV downloads from your own RadioReference account: a county's, a state's or the nationwide frequencies, a trunked
 system's sites, and its talkgroups. The Scanner tells them apart by their headers, so the file names don't matter; a file with
 the same name replaces the old one. Uploading or deleting restarts the bridge for a few seconds so the change is used.
+They name what the Scanner hears but are not your <a href="/frequencies">Frequencies</a> list: to rename, group or lock out
+their channels, use “Bring them into this list” there.
 The files stay on this Scanner (<code>{esc(RR_DIR)}</code>) and are never sent anywhere.</p></div>
 <div class="card"><h2>Progress <span id="st" class="mut"></span></h2><pre id="out" data-url="/api/area/log">{esc(chr(10).join(snap['lines']))}</pre></div>{POLL_JS}"""
         self.render(sess, "Area", body, "/area")
@@ -2975,7 +3053,23 @@ The files stay on this Scanner (<code>{esc(RR_DIR)}</code>) and are never sent a
 <script>document.getElementById('all').addEventListener('change',function(e){{
 var b=document.querySelectorAll('input[name^="id_"]');for(var i=0;i<b.length;i++)b[i].checked=e.target.checked;}});</script>"""
         fmt_opts = self.freq_options([(k, v[0]) for k, v in freqdb.EXPORT_FORMATS.items()], "wavelens")
-        body = f"""<div class="card"><p><b>{len(chans)}</b> channel{'' if len(chans) == 1 else 's'} · <b>{locked}</b> locked out · <b>{len(groups)}</b> group{'' if len(groups) == 1 else 's'}
+        area_card = ""
+        held = [r for r in rr_list() if r["kind"] in (1, 2, 3)]
+        lic = lic_info() or downloaded_pack_info()
+        if held or lic:
+            what = []
+            if held:
+                what.append(f"{len(held)} RadioReference export{'' if len(held) == 1 else 's'}")
+            if lic:
+                what.append(f"a licence pack of {lic['entries']:,} frequencies" if lic.get("entries") else "a licence pack")
+            lead = ("<b>Your channels are on the Area page.</b> " if not chans else "") + \
+                f"The Area page holds {' and '.join(what)}. The Scanner already uses them to name what it hears and to choose " \
+                "what Follow tunes, but they are not in this list, so you can't rename, group or lock them out here."
+            area_card = f"""<div class="card"><p>{lead}</p>
+<form method="post" action="/frequencies">{csrf_field(sess)}<button class="btn{' sec' if chans else ''}" name="do" value="from_area">Bring them into this list</button></form>
+<p class="note">You see every channel before anything is added, and channels already in your list are left as they are. Once
+they're here, tap a channel to give it your own name: your name is used everywhere ahead of the licence holder's.</p></div>"""
+        body = area_card + f"""<div class="card"><p><b>{len(chans)}</b> channel{'' if len(chans) == 1 else 's'} · <b>{locked}</b> locked out · <b>{len(groups)}</b> group{'' if len(groups) == 1 else 's'}
 {f'<span class="mut">· showing {len(shown)}</span>' if len(shown) != len(chans) else ''}</p>
 <div class="row"><a class="btn" href="/frequencies/edit{esc(self.freq_qs(q))}">Add a channel</a><a class="btn sec" href="/frequencies/import">Import</a>
 <a class="btn sec" href="/frequencies/backups">Backups</a></div>
@@ -3070,7 +3164,7 @@ the bandwidth is read from it. The position is the transmitter's, in decimal deg
                 problems = (f'<div class="warn"><b>{len(got["problems"])} row{"" if len(got["problems"]) == 1 else "s"} left out</b> '
                             f'(the rest are fine to import):<pre>{esc(chr(10).join(got["problems"][:60]))}</pre></div>')
             body = f"""<div class="card"><h2>Check before importing</h2>
-<table><tr><th>File</th><td>{esc(got['name'])} <span class="mut">read as {esc(freqdb.IMPORT_FORMATS[got['format']])}</span></td></tr>
+<table><tr><th>File</th><td>{esc(got['name'])} <span class="mut">read as {esc(freqdb.IMPORT_FORMATS.get(got['format'], "what the Scanner already uses"))}</span></td></tr>
 <tr><th>Channels readable</th><td><b>{len(got['channels'])}</b>{f' <span class="mut">({got["repeats"]} repeated in the file, counted once)</span>' if got['repeats'] else ''}</td></tr>
 <tr><th>New to your list</th><td><b>{len(got['channels']) - dup}</b></td></tr>
 <tr><th>Already in your list</th><td>{dup} <span class="mut">(same frequency and tone)</span></td></tr></table>{problems}
@@ -3093,7 +3187,10 @@ the bandwidth is read from it. The position is the transmitter's, in decimal deg
             ("Gqrx bookmarks", "a bookmarks.csv: frequency, name, modulation, bandwidth; the first tag becomes the group"),
             ("SDR++ frequency manager", "an exported list or the whole frequency manager file: name, frequency, bandwidth, mode"),
             ("RadioReference CSV", "your own export of a county's or agency's conventional frequencies. Trunked sites and talkgroups "
-                                   "belong on the Area page instead")))
+                                   "belong on the Area page instead. Exports already on the Area page come in with "
+                                   "“Bring them into this list” on the Frequencies page"),
+            ("Licence pack", "the licence .json file for your area (the one the Area page takes): one channel per licensed "
+                             "frequency, named after the licence holder, ready to rename")))
         body = f"""<div class="card"><form method="post" action="/frequencies" enctype="multipart/form-data">{csrf_field(sess)}
 <label>A file from your phone or computer (up to 4 MB)</label><input type="file" name="file" required>
 <div class="row"><button class="btn" name="do" value="import_upload">Read the file</button><a class="btn sec" href="/frequencies">Back</a></div></form>
@@ -3176,6 +3273,14 @@ survives a lost SD card, export the list and keep the file.</p>
                     self.flash(sess, f"Not imported: {e}.")
                     return self.redirect("/frequencies/import")
                 got["name"] = freqdb.text(os.path.basename(name.replace("\\", "/")), 80) or "file"
+                sess["freq_import"] = got
+                return self.redirect("/frequencies/import")
+            if do == "from_area":
+                got = area_channels()
+                if not got:
+                    self.flash(sess, "The Area page has no RadioReference frequency exports or licence pack to bring in.")
+                    return self.redirect("/frequencies")
+                got["format"], got["name"] = "area", "your Area page: " + ", ".join(got.pop("sources"))
                 sess["freq_import"] = got
                 return self.redirect("/frequencies/import")
             if do == "import_cancel":
@@ -3442,7 +3547,9 @@ Do this on your home Wi-Fi, not on public Wi-Fi.</div>
             opts = "".join(f'<option value="{k}"{" selected" if k == cur else ""}>{esc(v)}</option>' for k, v in SPOTTER_JOBS)
             state = ('<span class="ok">working</span>' if u.get("ok") else
                      f'<span class="bad">{esc(u.get("msg") or "not answering")}</span>')
-            rows += (f'<tr><th>{esc(u.get("u", "?"))}</th><td>{esc(u.get("name") or "ESP32")} {esc(u.get("ver") or "")}<br>'
+            chip = chip_label(u.get("chip") or "")
+            rows += (f'<tr><th>{esc(u.get("u", "?"))}</th><td>{esc(u.get("name") or "ESP32")} {esc(u.get("ver") or "")}'
+                     f'{" · " + esc(chip) if chip else ""}<br>'
                      f'{state} · {int(u.get("hits") or 0)} heard · now: {esc(u.get("role_label") or "")}{" (automatic)" if u.get("auto") else ""}</td>'
                      f'<td><form method="post" action="/spotter" class="inline">{csrf_field(sess)}<input type="hidden" name="do" value="role">'
                      f'<input type="hidden" name="id" value="{esc(u.get("id", ""))}"><select name="role" onchange="this.form.submit()">{opts}</select>'
