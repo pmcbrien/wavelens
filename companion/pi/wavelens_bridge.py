@@ -1663,6 +1663,8 @@ def rr_system_kind(system: str) -> str:
         return "nxdn"
     if "type ii" in s or "smartnet" in s or "smartzone" in s or "motorola" in s:
         return "moto"
+    if "mpt" in s and "1327" in s:
+        return "mpt"
     if "ltr" in s:
         return "ltr"
     return ""
@@ -3497,8 +3499,11 @@ DIGITAL_MODES = {"dmr": ("-fs", 2), "p25": ("-f1", 1), "nxdn": ("-fi", 1), "dsta
                  # Motorola Type II (SmartNet / SmartZone): analog voice, digital control channel. Not dsd-fme:
                  # the bridge's own decoder (smartnet.py) reads the control channel from rtl_fm and a second
                  # rtl_fm plays the voice channel of each grant. See serve_smartnet().
-                 "trunkm": ("", 1)}
-TRUNK_MODES = ("trunk", "trunkq", "trunke", "trunkd", "trunkm")
+                 "trunkm": ("", 1),
+                 # MPT 1327 (Telstra Fleetcoms and the like): analog FM voice, 1200 bit/s FFSK control channel.
+                 # The bridge's own decoder (mpt1327.py), run the same way as smartnet.py.
+                 "trunkp": ("", 1)}
+TRUNK_MODES = ("trunk", "trunkq", "trunke", "trunkd", "trunkm", "trunkp")
 ENC_RE = re.compile(r"\b(ENC|Encrypted|ALG(?:ID)?\s*[:=]?\s*(?:0x)?[0-9A-Fa-f]+)\b", re.I)
 CALL_RE = re.compile(r"\bTG[:= ]\s*(\d+)")
 # The link control word of the voice channel being decoded: " - Group 1402 Source 0". This is the call
@@ -4150,7 +4155,7 @@ def tg_category(tg: int, system: "str | None" = None, sid: "str | None" = None) 
         return "police" if TRUNK.get("interop") == "police" else "other"
     return cat
 HUNT = {"on": False, "cancel": False, "sweeping": False, "gen": 0}
-TRUNK_KINDS = ("p25", "dmr", "nxdn", "edacs", "moto")
+TRUNK_KINDS = ("p25", "dmr", "nxdn", "edacs", "moto", "mpt")
 # Where control channels live: the base-station (output) side of the trunking bands, 800 MHz first
 # (most US public-safety P25 systems), then 700 MHz, 900 MHz, UHF and VHF.
 CC_BANDS = [("851M:869M:12.5k", 851.0, 869.0, "800 MHz"), ("769M:775M:12.5k", 769.0, 775.0, "700 MHz"),
@@ -4168,6 +4173,8 @@ def trunk_kind(mode: str) -> str:
         return "p25"
     if "type ii" in m or "smartnet" in m or "smartzone" in m or m == "moto":
         return "moto"
+    if "mpt" in m and "1327" in m or m == "mpt":
+        return "mpt"
     if m.startswith("dmr") or "trbo" in m:
         return "dmr"
     if m.startswith("nxdn"):
@@ -4191,6 +4198,8 @@ def trunk_modes(kind: str, row=None) -> list:
         return ["trunkd"]
     if kind == "moto":
         return ["trunkm"]
+    if kind == "mpt":
+        return ["trunkp"]
     qpsk_first = TRUNK["qpsk"]
     if row is not None and not qpsk_first:
         text = " ".join(str(v) for v in row.values() if v)
@@ -4230,6 +4239,8 @@ def cc_sync_ok(sync: str, mode: str) -> bool:
     u = sync.upper()
     if mode == "trunkm":
         return u.startswith("MOTO")
+    if mode == "trunkp":
+        return u.startswith("MPT")
     if mode == "trunke":
         return u.startswith("EDACS")
     if mode == "trunkd":
@@ -4428,7 +4439,7 @@ def trunk_try(tries: list, what: str) -> None:
     (m, md), TRUNK["tries"] = uniq[0], uniq[1:]
     TRUNK["cc_at"] = time.time()
     trunk_prep(m, md)
-    listen_status(f"trunked: trying {m:.4f} MHz ({'QPSK' if md == 'trunkq' else 'C4FM' if md == 'trunk' else 'Type II' if md == 'trunkm' else md}) as the control channel of {what}")
+    listen_status(f"trunked: trying {m:.4f} MHz ({'QPSK' if md == 'trunkq' else 'C4FM' if md == 'trunk' else 'Type II' if md == 'trunkm' else 'MPT 1327' if md == 'trunkp' else md}) as the control channel of {what}")
     listen_start(m, md, LISTEN["sq"], 0.0)
 
 
@@ -5380,11 +5391,27 @@ def listen_stop(why: str = "stopped", cancel_hunt: bool = False) -> None:
         print(f"bridge: listen: {why}", file=sys.stderr)
 
 
+# Voice in the civil airband is AM and nothing else, whatever the list or the app asked for: a channel typed in
+# as FM (or left on auto) there played as a hiss (128.900 on an Australian list, 18 Dec 2026). Military air
+# (225-400 MHz) is AM too, but that range also holds other services, so only "auto" becomes AM there.
+AM_ALWAYS = [(108.0, 137.0)]
+AM_ON_AUTO = [(225.0, 400.0)]
+
+
+def am_where_am(mhz: float, mode: str) -> str:
+    if mode in ("fm", "fmn", "auto", "") and any(lo <= mhz < hi for lo, hi in AM_ALWAYS):
+        return "am"
+    if mode == "auto" and any(lo <= mhz < hi for lo, hi in AM_ON_AUTO):
+        return "am"
+    return mode
+
+
 def listen_start(mhz: float, mode: str, sq: int, tol: float = 0.05) -> None:
     """Ask the listener thread for a frequency. One thread, one rtl_fm: a new request while one is
     starting or playing replaces it (the generation changes and the old one winds down).
     mhz is where the sweep placed the carrier, tol how far it may be off; the listen is on the likeliest
     channel for that (snap_channel), and later sweep readings may move it (hone)."""
+    mode = am_where_am(mhz, mode)
     mode = mode if mode in LISTEN_MODES or mode in DIGITAL_MODES else "fm"
     raw = mhz
     mhz = round(mhz, 4) if mode in TRUNK_MODES else snap_channel(mhz, tol)   # a control channel is given exactly
@@ -6070,22 +6097,39 @@ SMARTNET_RATE = 24000       # rtl_fm output on the control channel; 6.7 samples 
 SMARTNET_CC_WAIT_S = 10.0   # no decodable OSW within this → not a Type II control channel
 SMARTNET_CALL_S = 6.0       # a voice channel is played this long after its grant / last update (off the control
                             # channel nothing renews it; Type II calls are short and the next grant re-tunes)
+MPT_RATE = 12000            # rtl_fm output on an MPT 1327 control channel: 10 samples per 1200-baud bit
+MPT_CALL_S = 45.0           # MPT 1327 holds one channel for the whole conversation and sends its grant once, so a
+MPT_HANG_S = 4.0            # call is played until the channel has been quiet this long (or MPT_CALL_S at most)
+# Channel numbering where mpt1327.py has no plan for the band: WAVELENS_MPT_BASE (MHz, channel 0) and
+# WAVELENS_MPT_STEP (kHz). Without either, calls are shown but cannot be tuned.
+MPT_BASE = float(os.environ.get("WAVELENS_MPT_BASE", "0") or 0)
+MPT_STEP = float(os.environ.get("WAVELENS_MPT_STEP", "12.5") or 12.5)
 MOTO_BAND = "800"           # --moto-band: 800 | 800r | 800s | 900 | obt:base:spacing:offset
 
 
-def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
+def serve_smartnet(cc_mhz: float, sq: int, gen: int, mpt: bool = False) -> None:
     """Follow a Motorola Type II system. rtl_fm demodulates the control channel (narrow FM, discriminator
     out) into smartnet.py, which prints grants as JSON lines. On a group grant the control-channel rtl_fm
     is stopped, a second rtl_fm plays the voice channel (analog FM, squelch) for SMARTNET_CALL_S (or until
     its squelch closes), then the control channel is resumed. One dongle does both, in turn — the way a
-    single-receiver scanner does it. Encrypted-flagged calls are skipped. Receive only."""
+    single-receiver scanner does it. Encrypted-flagged calls are skipped. Receive only.
+    mpt: the same for an MPT 1327 system (mpt1327.py; sync "MPT"): speech go-to-channel messages are the
+    grants, data calls are shown and not tuned, and a call keeps its channel until it has gone quiet."""
     import select
     dev = f" -d {shlex.quote(LISTEN['dev'])}" if LISTEN["dev"] else ""
     ppm = f" -p {LISTEN['ppm']}" if LISTEN["ppm"] else ""
-    dec_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smartnet.py")
+    dec_name = "mpt1327.py" if mpt else "smartnet.py"
+    what = "MPT 1327" if mpt else "Type II"
+    tag = "mpt1327" if mpt else "smartnet"
+    sync_name = "MPT" if mpt else "MOTO"
+    rate = MPT_RATE if mpt else SMARTNET_RATE
+    call_s, hang_s = (MPT_CALL_S, MPT_HANG_S) if mpt else (SMARTNET_CALL_S, 1.5)
+    dec_args = (["--rate", str(rate), "--cc", f"{cc_mhz:.4f}"] + (["--base", str(MPT_BASE), "--step", str(MPT_STEP)] if MPT_BASE else [])
+                if mpt else ["--rate", str(rate), "--band", MOTO_BAND])
+    dec_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), dec_name)
     if not os.path.exists(dec_path):
-        listen_stop("smartnet.py missing"); listen_status("Motorola Type II needs companion/pi/smartnet.py next to the bridge"); return
-    cc_cmd = f"rtl_fm -f {cc_mhz:.4f}M -M fm -s {SMARTNET_RATE} -l 0 -g {LISTEN['gain']}{ppm}{dev} -"
+        listen_stop(f"{dec_name} missing"); listen_status(f"{what} needs companion/pi/{dec_name} next to the bridge"); return
+    cc_cmd = f"rtl_fm -f {cc_mhz:.4f}M -M fm -s {rate} -l 0 -g {LISTEN['gain']}{ppm}{dev} -"
 
     class Holder:                           # what the status loop reads (p.sync / p.call like a dsd-fme process)
         sync, sync_at, call, call_at = "", 0.0, "", 0.0
@@ -6095,8 +6139,9 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
     LISTEN["proc"] = p
     LISTEN["starting"] = False
     LISTEN["tuned_at"] = LISTEN["last_audio"] = time.time()
-    print(f"bridge: listen: {cc_mhz:.4f} MHz trunkm (Motorola Type II, band {MOTO_BAND})", file=sys.stderr)
-    listen_status(f"listening on {cc_mhz:.4f} MHz (TRUNKM): decoding the Type II control channel")
+    print(f"bridge: listen: {cc_mhz:.4f} MHz " + ("trunkp (MPT 1327)" if mpt else f"trunkm (Motorola Type II, band {MOTO_BAND})"), file=sys.stderr)
+    listen_status(f"listening on {cc_mhz:.4f} MHz ({'TRUNKP' if mpt else 'TRUNKM'}): decoding the {what} control channel")
+    told = {"plan": False, "check": False}
     enc = Ima()
     cur = {"tg": 0, "mhz": 0.0, "since": 0.0, "voice": None, "cc": None, "dec": None}
 
@@ -6104,7 +6149,7 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
         cur["cc"] = start_tool(cc_cmd, gen, stdout=subprocess.PIPE)
         if not cur["cc"]:
             return False
-        cur["dec"] = subprocess.Popen([sys.executable, "-I", dec_path, "--rate", str(SMARTNET_RATE), "--band", MOTO_BAND],
+        cur["dec"] = subprocess.Popen([sys.executable, "-I", dec_path] + dec_args,
                                       stdin=cur["cc"].stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         return True
 
@@ -6148,7 +6193,7 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
                     except Exception:
                         pass
                 # back to the control channel when the call's time is up, or the squelch has been shut 1.5 s
-                done = now - cur["since"] > SMARTNET_CALL_S or (now - cur["since"] > 1.0 and now - LISTEN["last_audio"] > 1.5)
+                done = now - cur["since"] > call_s or (now - cur["since"] > 1.0 and now - LISTEN["last_audio"] > hang_s)
                 if done or (r and not chunk):
                     stop_voice()
                     p.call, cur["tg"] = "", 0
@@ -6161,7 +6206,7 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
                     TRUNK["cc_at"] = 0.0
                     cc_forget(cc_mhz)
                     stop_cc()
-                    trunk_next(f"no Type II control channel on {cc_mhz:.4f} MHz")
+                    trunk_next(f"no {what} control channel on {cc_mhz:.4f} MHz")
                     return
                 continue
             line = cur["dec"].stdout.readline()
@@ -6172,14 +6217,34 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
             except ValueError:
                 continue
             kind = ev.get("ev")
+            if mpt and kind == "stats":
+                # heard the sync word again and again but no codeword passes its check: say so once, for support
+                if not n_osw and not told["check"] and int(ev.get("syncs") or 0) >= 20 and not int(ev.get("good") or 0):
+                    told["check"] = True
+                    log_line(f"mpt1327: {ev.get('syncs')} sync words on {cc_mhz:.4f} MHz but no codeword passes its check (weak signal?)")
+                continue
             if n_osw == 0 and kind in ("grant", "update", "idle", "cc", "sysid", "stats"):
                 n_osw = 1
-                p.sync, p.sync_at = "MOTO", now
-                LISTEN["detected"] = "MOTO"
+                p.sync, p.sync_at = sync_name, now
+                LISTEN["detected"] = sync_name
             if kind == "sysid":
-                log_line(f"smartnet: system {int(ev.get('sysid') or 0):04X}, control channel {ev.get('mhz')} MHz")
+                if mpt:
+                    log_line(f"mpt1327: system code {int(ev.get('sysid') or 0):04X} on {cc_mhz:.4f} MHz"
+                             + ("" if ev.get("plan") else "; no channel plan for this band (set WAVELENS_MPT_BASE): calls are shown, not played"))
+                else:
+                    log_line(f"smartnet: system {int(ev.get('sysid') or 0):04X}, control channel {ev.get('mhz')} MHz")
                 continue
-            if kind not in ("grant", "update") or not ev.get("mhz"):
+            if kind not in ("grant", "update"):
+                continue
+            if mpt and (ev.get("data") or not ev.get("mhz")):
+                # a data call, or a channel number with no plan to turn it into a frequency: shown, not tuned
+                p.call, p.call_at = f"TG {int(ev.get('tg') or 0)} · " + ("data" if ev.get("data") else f"channel {ev.get('chan')}"), now
+                if not ev.get("data") and not told["plan"]:
+                    told["plan"] = True
+                    listen_status(f"MPT 1327: calls are on channel numbers this Pi has no frequency plan for "
+                                  f"(first: channel {ev.get('chan')}); set WAVELENS_MPT_BASE in the Pi's settings to hear them")
+                continue
+            if not ev.get("mhz"):
                 continue
             tg = int(ev.get("tg") or 0)
             if ev.get("enc"):
@@ -6193,7 +6258,7 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int) -> None:
             stop_cc()
             if start_voice(cur["mhz"]):
                 LISTEN["last_audio"] = now
-                log_line(f"smartnet: TG {tg} on {cur['mhz']:.4f} MHz")
+                log_line(f"{tag}: TG {tg} on {cur['mhz']:.4f} MHz")
             elif not start_cc():
                 listen_stop("no dongle"); no_dongle_status(); break
     finally:
@@ -6284,6 +6349,8 @@ def _serve_listen(req: tuple, gen: int) -> None:
         return
     if mode == "trunkm":
         return serve_smartnet(mhz, sq, gen)
+    if mode == "trunkp":
+        return serve_smartnet(mhz, sq, gen, mpt=True)
     dev = f" -d {shlex.quote(LISTEN['dev'])}" if LISTEN["dev"] else ""
     procs = []
     sock = None

@@ -28,7 +28,7 @@ install -d /usr/local/lib/wavelens /usr/local/lib/wavelens/packs /usr/local/lib/
 # The area folder: the licence pack wavelens-area downloads for the postcode set on this companion, and the
 # owner's own RadioReference exports in rr/. The bridge reads it at start; nothing ships in it.
 install -d /var/lib/wavelens/area /var/lib/wavelens/area/rr
-install -m 0755 wavelens_bridge.py smartnet.py run-bridge.sh /usr/local/lib/wavelens/
+install -m 0755 wavelens_bridge.py smartnet.py mpt1327.py run-bridge.sh /usr/local/lib/wavelens/
 install -m 0644 regions.py spotters.py area.py freqdb.py radio_power.py /usr/local/lib/wavelens/
 install -m 0755 wavelens-area /usr/local/bin/wavelens-area
 install -m 0644 ../../packs/??.json /usr/local/lib/wavelens/packs/ 2>/dev/null || true
