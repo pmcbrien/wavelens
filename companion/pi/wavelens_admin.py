@@ -151,7 +151,9 @@ BRIDGE_UNIT = "wavelens-bridge"
 ADMIN_UNIT = "wavelens-admin"
 PORT = int(os.environ.get("WAVELENS_ADMIN_PORT", "8080"))
 
-SESSION_TTL = 12 * 3600          # seconds
+SESSION_TTL = 12 * 3600          # seconds: a login never lasts longer than this ...
+SESSION_IDLE = 30 * 60           # ... and ends sooner once no request has used it for this long
+SESSION_SAVE_SLACK = 60          # write the sessions file again only when an expiry moved by more than this
 LOGIN_MAX_FAILS = 5              # per IP ...
 LOGIN_WINDOW = 10 * 60           # ... per 10 minutes
 MAX_FORM_BODY = 64 * 1024        # ordinary POST bodies
@@ -295,8 +297,11 @@ SESSIONS_FILE = "/run/wavelens/admin-sessions.json"   # root-only, tmpfs: surviv
 
 
 class Sessions:
-    """Session table: token -> {expires, csrf, flash}. Kept in a root-only file on tmpfs as well, so the restart
-    an update does part-way through doesn't log the owner out of the page that is showing its progress."""
+    """Session table: token -> {created, expires, csrf, flash}. Kept in a root-only file on tmpfs as well, so the
+    restart an update does part-way through doesn't log the owner out of the page that is showing its progress.
+
+    A session ends SESSION_IDLE after the last request that used it, and never later than SESSION_TTL after the
+    login: expires = min(created + SESSION_TTL, last use + SESSION_IDLE), moved forward by every get()."""
 
     def __init__(self, path=None):
         self.lock = threading.Lock()
@@ -308,8 +313,15 @@ class Sessions:
                 if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
                     with open(path) as f:
                         now = time.time()
-                        self.table = {k: {"expires": float(v["expires"]), "csrf": str(v["csrf"]), "flash": None}
-                                      for k, v in json.load(f).items() if float(v["expires"]) > now}
+                        for k, v in json.load(f).items():
+                            exp = float(v["expires"])
+                            # a file from before the idle timeout has no "created": its login was 12 h before
+                            # its expiry. Either way nothing loaded lasts longer than one idle period from now.
+                            created = float(v.get("created", exp - SESSION_TTL))
+                            exp = min(exp, created + SESSION_TTL, now + SESSION_IDLE)
+                            if exp > now:
+                                self.table[k] = {"created": created, "expires": exp, "saved": exp,
+                                                 "csrf": str(v["csrf"]), "flash": None}
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 self.table = {}
         self.fails = collections.defaultdict(list)   # ip -> [timestamps of failed logins]
@@ -317,8 +329,10 @@ class Sessions:
 
     def new(self):
         tok = secrets.token_urlsafe(32)
+        now = time.time()
         with self.lock:
-            self.table[tok] = {"expires": time.time() + SESSION_TTL,
+            exp = now + min(SESSION_IDLE, SESSION_TTL)
+            self.table[tok] = {"created": now, "expires": exp, "saved": exp,
                                "csrf": secrets.token_urlsafe(24), "flash": None}
             self._save()
         return tok
@@ -332,19 +346,34 @@ class Sessions:
             tmp = self.path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w") as f:
-                json.dump({k: {"expires": v["expires"], "csrf": v["csrf"]} for k, v in self.table.items()}, f)
+                json.dump({k: {"created": v["created"], "expires": v["expires"], "csrf": v["csrf"]}
+                           for k, v in self.table.items()}, f)
             os.replace(tmp, self.path)
         except OSError:
-            pass
+            return
+        for v in self.table.values():
+            v["saved"] = v["expires"]
 
-    def get(self, tok):
+    def get(self, tok, touch=True):
+        """The live session for a token, or None. A request that uses it (touch) slides its idle expiry forward,
+        up to SESSION_TTL after the login. The file is rewritten only when an expiry moved by more than
+        SESSION_SAVE_SLACK, so a page polling every 2 s doesn't rewrite it every 2 s; after a restart a session
+        may therefore end up to that much sooner than it would have."""
         if not tok:
             return None
         with self.lock:
             s = self.table.get(tok)
-            if s and s["expires"] < time.time():
-                del self.table[tok]
+            if not s:
                 return None
+            now = time.time()
+            if touch and s["expires"] > now:
+                s["expires"] = min(s["created"] + SESSION_TTL, now + SESSION_IDLE)
+            if s["expires"] <= now:             # idle too long, or past SESSION_TTL since the login
+                del self.table[tok]
+                self._save()
+                return None
+            if abs(s["expires"] - s.get("saved", 0)) > SESSION_SAVE_SLACK:
+                self._save()
             return s
 
     def new_setup(self):
@@ -1842,6 +1871,32 @@ def csrf_field(sess):
     return f'<input type="hidden" name="csrf" value="{esc(sess["csrf"])}">'
 
 
+# Enter in a password box submits its form. Browsers do this by themselves (implicit submission), and this only
+# steps in when they didn't: a browser's saved-login pop-up can take the Enter key, which left the login page
+# needing a click on "Log in". The check runs after the key's own handling, so a form the browser already
+# submitted is not sent twice. Forms opt in with data-enter.
+ENTER_JS = """
+<script>
+(function(){
+  document.querySelectorAll('form[data-enter]').forEach(function(f){
+    var sent=false;
+    f.addEventListener('submit',function(){ sent=true; });
+    f.querySelectorAll('input[type=password]').forEach(function(i){
+      i.addEventListener('keydown',function(e){
+        if((e.key!=='Enter'&&e.keyCode!==13)||e.isComposing||e.shiftKey||e.ctrlKey||e.altKey||e.metaKey) return;
+        setTimeout(function(){
+          if(sent) return;
+          sent=true;
+          var b=f.querySelector('button[type=submit]');
+          if(f.requestSubmit){ f.requestSubmit(b||undefined); } else if(b){ b.click(); } else { f.submit(); }
+        },0);
+      });
+    });
+  });
+})();
+</script>"""
+
+
 # Tiny poller used by the logs, update and spotter pages. Fetches JSON {lines:[...]} every 2 s.
 POLL_JS = """
 <script>
@@ -2235,15 +2290,42 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
 
-    def session(self):
+    def session(self, touch=True):
         c = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
         tok = c["wl_session"].value if "wl_session" in c else None
-        return tok, SESSIONS.get(tok)
+        sess = SESSIONS.get(tok, touch=touch)
+        self.live_session = (tok, sess) if sess else None   # end_headers() renews its cookie on the reply
+        return tok, sess
 
     @staticmethod
-    def cookie(tok, expire=False):
+    def cookie(tok, expire=False, max_age=None):
+        """The session cookie. It lives exactly as long as the session can: one idle period for a new login,
+        and each reply to a logged-in request sends it again with the time the session now has left."""
         base = f"wl_session={tok}; Path=/; HttpOnly; SameSite=Strict"
-        return base + ("; Max-Age=0" if expire else f"; Max-Age={SESSION_TTL}")
+        if expire:
+            return base + "; Max-Age=0"
+        return base + f"; Max-Age={min(SESSION_IDLE, SESSION_TTL) if max_age is None else max(1, int(max_age))}"
+
+    def send_response(self, code, message=None):
+        self.cookie_sent = False
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == "set-cookie" and str(value).startswith("wl_session="):
+            self.cookie_sent = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        """A reply to a logged-in request carries the session cookie again with its new Max-Age, so the browser
+        forgets it when the server would (an idle timeout slides with every request). Not when the reply sets the
+        cookie itself (log in, log out, password change), nor once the session was dropped while handling it."""
+        live = getattr(self, "live_session", None)
+        if live and not getattr(self, "cookie_sent", False):
+            tok, sess = live
+            if SESSIONS.get(tok, touch=False) is sess:
+                super().send_header("Set-Cookie", self.cookie(tok, max_age=sess["expires"] - time.time()))
+        self.live_session = None
+        super().end_headers()
 
     def body_length(self, limit, too_big):
         """The request's Content-Length, checked: a negative, malformed or oversized one is refused (a -1
@@ -2293,13 +2375,16 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routing ---------------------------------------------------------------------------
     def do_GET(self):
+        self.live_session = None
         url = urllib.parse.urlsplit(self.path)
         path, q = url.path, urllib.parse.parse_qs(url.query)
         if not admin_exists():
             if not host_ok(self.headers.get("Host")):
                 return self.bad_host()
             return self.page_setup()
-        tok, sess = self.session()
+        # The pages' own background polls (/api/..., every few seconds while Status, Logs or Update is open) are
+        # not someone using the page, so they don't hold a session open past its idle timeout.
+        tok, sess = self.session(touch=not path.startswith("/api/"))
         if path == "/login" or not sess:
             return self.page_login()
         routes = {"/": self.page_status, "/diagnostics": self.page_diag, "/logs": self.page_logs, "/settings": self.page_settings,
@@ -2343,6 +2428,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_html(page("Not found", "<p>No such page.</p>", nav=True), 404)
 
     def do_POST(self):
+        self.live_session = None
         path = urllib.parse.urlsplit(self.path).path
         try:
             if not admin_exists():
@@ -2396,10 +2482,10 @@ class Handler(BaseHTTPRequestHandler):
 open this page. If you forget it: <code>sudo wavelens-admin --reset-password</code> over SSH, or delete
 <code>/etc/wavelens/admin.json</code> on the SD card.</p>
 {f'<div class="warn">{esc(err)}</div>' if err else ''}
-<form method="post" action="/"><input type="hidden" name="csrf" value="{esc(csrf)}">
+<form method="post" action="/" data-enter><input type="hidden" name="csrf" value="{esc(csrf)}">
 <label>Password (at least 8 characters)</label><input type="password" name="p1" autocomplete="new-password">
 <label>Type it again</label><input type="password" name="p2" autocomplete="new-password">
-<button class="btn" type="submit">Set admin password</button></form></div>"""
+<button class="btn" type="submit">Set admin password</button></form></div>{ENTER_JS}"""
         self.send_html(page("Set an admin password", body, nav=False), cookie=cookie)
 
     def post_setup(self):
@@ -2421,11 +2507,11 @@ open this page. If you forget it: <code>sudo wavelens-admin --reset-password</co
 
     def page_login(self, err=""):
         body = f"""<div class="card">{f'<div class="warn">{esc(err)}</div>' if err else ''}
-<form method="post" action="/login"><label>Admin password</label>
+<form method="post" action="/login" data-enter><label>Admin password</label>
 <input type="password" name="password" autocomplete="current-password" autofocus>
 <button class="btn" type="submit">Log in</button></form>
 <p class="note">Forgot it? <code>sudo wavelens-admin --reset-password</code> over SSH, or delete
-<code>/etc/wavelens/admin.json</code> on the SD card, then reload this page.</p></div>"""
+<code>/etc/wavelens/admin.json</code> on the SD card, then reload this page.</p></div>{ENTER_JS}"""
         self.send_html(page("Log in", body, nav=False))
 
     def post_login(self):
@@ -2473,13 +2559,13 @@ Write to <a href="mailto:{esc(SOURCE_CONTACT)}">{esc(SOURCE_CONTACT)}</a>.</p></
         self.render(sess, "Open-source licences", body, "")
 
     def page_account(self, sess):
-        body = f"""<div class="card"><h2>Change password</h2><form method="post" action="/account">{csrf_field(sess)}
+        body = f"""<div class="card"><h2>Change password</h2><form method="post" action="/account" data-enter>{csrf_field(sess)}
 <label>Current password</label><input type="password" name="old" autocomplete="current-password">
 <label>New password (at least 8 characters)</label><input type="password" name="p1" autocomplete="new-password">
 <label>Type it again</label><input type="password" name="p2" autocomplete="new-password">
 <button class="btn" type="submit">Change password</button></form></div>
 <div class="card"><h2>Log out</h2><form method="post" action="/logout">{csrf_field(sess)}<button class="btn sec" type="submit">Log out</button></form>
-<p class="note">Sessions last 12 hours. Recovery if locked out: <code>sudo wavelens-admin --reset-password</code>.</p></div>"""
+<p class="note">You are logged out after 30 minutes without using this page, and 12 hours after logging in at the latest. Recovery if locked out: <code>sudo wavelens-admin --reset-password</code>.</p></div>{ENTER_JS}"""
         self.render(sess, "Account", body, "/account")
 
     def post_account(self, sess, form, files, tok):

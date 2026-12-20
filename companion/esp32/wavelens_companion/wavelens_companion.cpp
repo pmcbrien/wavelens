@@ -203,6 +203,14 @@ static uint16_t              mtu = 23;
 // on Serial with an '@' in front (so the Pi tells them from boot and debug text), commands come in on Serial,
 // and the board stops advertising over Bluetooth so the phone doesn't see a second Spotter to pair.
 static volatile bool         usbHost = false;
+// Which port the Pi is on. CDC-on-boot builds (C3 / C5 / C6) make Serial the chip's own USB, but a dev kit with
+// two connectors (C5-DevKitC-1) also has one through a USB-UART bridge to UART0. A Pi on that one got no answer
+// (UART0 was never started) and showed "waiting for the board" forever. Both ports take commands now, and the
+// '@' lines go back on the one the Pi's {"c":"host"} came in on. Classic ESP32 / S3 builds: Serial is UART0.
+#if ARDUINO_USB_CDC_ON_BOOT
+  #define HOST_PORT2 Serial0
+#endif
+static Stream* hostPort = &Serial;
 
 // Output ring: the Wi-Fi callback runs in the Wi-Fi task, so lines are queued and
 // drained from loop() where it is safe to notify.
@@ -237,9 +245,9 @@ static void drain() {
     if (usbHost) {
       const char* s = q[qt];
       size_t len = strlen(s);
-      Serial.write('@');
-      Serial.write((const uint8_t*)s, len);
-      if (len == 0 || s[len - 1] != '\n') Serial.write('\n');
+      hostPort->write('@');
+      hostPort->write((const uint8_t*)s, len);
+      if (len == 0 || s[len - 1] != '\n') hostPort->write('\n');
     }
     if (linked && txChar && (!locked || secured)) {   // locked: nothing for a phone that hasn't paired
       const char* s = q[qt];
@@ -1716,43 +1724,50 @@ static ServerCB serverCb;
 
 // ------------------------------------------------------------------ commands from the Pi over USB
 
-static char serBuf[1024]; static size_t serLen = 0;   // a channel list for a parked radio can be long
-static bool serOver = false;                          // the line overflowed serBuf: drop it whole at its '\n'
+// One line buffer per port (a channel list for a parked radio can be long); over: the line overflowed, so it
+// is dropped whole at its '\n'.
+struct LineIn { char buf[1024]; size_t len; bool over; };
+static LineIn serIn;
+#ifdef HOST_PORT2
+static LineIn ser2In;
+#endif
 
-static void serialTick() {
-  while (Serial.available() > 0) {
-    int b = Serial.read();
+static void serialTick(Stream& port, LineIn& in) {
+  char* serBuf = in.buf;
+  while (port.available() > 0) {
+    int b = port.read();
     if (b < 0) break;
     if (b == '\r') continue;
     if (b != '\n') {
-      if (serOver) continue;
-      if (serLen < sizeof serBuf - 1) serBuf[serLen++] = (char)b; else { serOver = true; serLen = 0; }
+      if (in.over) continue;
+      if (in.len < sizeof in.buf - 1) serBuf[in.len++] = (char)b; else { in.over = true; in.len = 0; }
       continue;
     }
-    serBuf[serLen] = 0;
-    if (serOver) { serOver = false; serLen = 0; continue; }
-    if (serLen && serBuf[0] == '{') {
+    serBuf[in.len] = 0;
+    if (in.over) { in.over = false; in.len = 0; continue; }
+    if (in.len && serBuf[0] == '{') {
       if (strstr(serBuf, "\"c\":\"host\"")) {
+        hostPort = &port;                       // answer on the port the Pi is on
         if (!usbHost) {
           usbHost = true;
           if (!linked) NimBLEDevice::stopAdvertising();
-          Serial.println("host: driven by the Pi over USB");
+          port.println("host: driven by the Pi over USB");
         }
         hello();
         status("hosted by the Pi over USB");
       } else if (strstr(serBuf, "\"c\":\"unlock\"")) {
         secReset("asked over USB");             // physical access: the recovery path
       } else if (strstr(serBuf, "\"c\":\"passkey\"")) {
-        Serial.printf("passkey %06lu (%s)\n", (unsigned long)passkey, locked ? "locked" : "not locked");
+        port.printf("passkey %06lu (%s)\n", (unsigned long)passkey, locked ? "locked" : "not locked");
       } else if (strstr(serBuf, "\"c\":\"unhost\"")) {
         usbHost = false;
         NimBLEDevice::startAdvertising();
-        Serial.println("host: released; advertising again");
+        port.println("host: released; advertising again");
       } else {
         applyCommand(serBuf, true);
       }
     }
-    serLen = 0;
+    in.len = 0;
   }
 }
 
@@ -1766,6 +1781,9 @@ static void ledTick(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
+#ifdef HOST_PORT2
+  HOST_PORT2.begin(115200);                    // the bridge port, at the speed the Pi opens it with
+#endif
   if (LED_PIN >= 0) { pinMode(LED_PIN, OUTPUT); for (int i = 0; i < 2; i++) { digitalWrite(LED_PIN, LED_ON); delay(120); digitalWrite(LED_PIN, LED_OFF); delay(120); } }
   // Name and pair code from the Bluetooth MAC, so two boards in one car are told apart.
   uint8_t mac[6]; esp_read_mac(mac, ESP_MAC_BT);
@@ -1866,7 +1884,10 @@ void loop() {
       ledTick(now); drain(); delay(2); return;
     }
   }
-  serialTick();
+  serialTick(Serial, serIn);
+#ifdef HOST_PORT2
+  serialTick(HOST_PORT2, ser2In);
+#endif
   wifiTick(now);
   rfTick(now);
   subghzTick();

@@ -22,7 +22,9 @@ If you renamed the Pi on the Wi-Fi page, use `http://<new-name>.local:8080`.
 ## First visit: set a password
 
 The first time the page is opened it asks you to choose an admin password (at least 8 characters, typed
-twice). Every later visit asks for that password; a login lasts 12 hours on that device. Change it on the
+twice). Every later visit asks for that password. A login ends after 30 minutes without using the page (each
+page you open or action you take restarts the 30 minutes; a page left open that only refreshes itself, such
+as Status or Logs, doesn't count), and 12 hours after logging in at the latest. Change the password on the
 **Account** page.
 
 A kit that arrives already set up may have had its password chosen during setup, so the page asks you to log
