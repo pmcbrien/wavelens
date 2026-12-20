@@ -53,11 +53,22 @@ MIN_HZ, MAX_HZ = 100_000, 30_000_000_000          # 100 kHz to 30 GHz: anything 
 RTL_HZ = (24_000_000, 1_766_000_000)              # what the kit's RTL-SDRs tune; outside it a channel is reference only
 
 # How the Scanner can listen to a channel. The first six are what the bridge tunes; the rest are kept
-# faithfully for import and export and listened to as "auto".
-MODES = ("auto", "fm", "am", "dmr", "p25", "nxdn", "wfm", "usb", "lsb", "cw", "dstar", "ysf", "data")
+# faithfully for import and export and listened to as "auto". The last three mark a trunked system's
+# control channel: the Scanner's control-channel hunt follows the system on it (decoded as that kind) even
+# where no RadioReference export lists the system, and names it from this list.
+MODES = ("auto", "fm", "am", "dmr", "p25", "nxdn", "wfm", "usb", "lsb", "cw", "dstar", "ysf", "data",
+         "p25cc", "dmrcc", "mpt1327")
 LISTEN_MODES = ("fm", "am", "dmr", "p25", "nxdn")
 MODE_NAMES = {"auto": "Auto", "fm": "FM", "am": "AM", "dmr": "DMR", "p25": "P25", "nxdn": "NXDN", "wfm": "Wide FM",
-              "usb": "USB", "lsb": "LSB", "cw": "CW", "dstar": "D-STAR", "ysf": "System Fusion", "data": "Data"}
+              "usb": "USB", "lsb": "LSB", "cw": "CW", "dstar": "D-STAR", "ysf": "System Fusion", "data": "Data",
+              "p25cc": "P25 trunked control channel", "dmrcc": "DMR trunked control channel (Capacity Max, Connect Plus, Tier III)",
+              "mpt1327": "MPT 1327 trunked control channel"}
+# Control-channel mode -> the kind of trunked system the bridge decodes it as (its trunk_kind names).
+CONTROL_MODES = {"p25cc": "p25", "dmrcc": "dmr", "mpt1327": "mpt"}
+# Other spellings of those, as a CSV typed by hand or another tool writes them.
+MODE_ALIASES = {"mpt": "mpt1327", "mpt-1327": "mpt1327", "mpt 1327": "mpt1327", "mpt1327 cc": "mpt1327",
+                "p25 cc": "p25cc", "p25-cc": "p25cc", "p25 control": "p25cc", "p25 control channel": "p25cc",
+                "dmr cc": "dmrcc", "dmr-cc": "dmrcc", "dmr control": "dmrcc", "dmr control channel": "dmrcc"}
 TONE_TYPES = ("", "ctcss", "dcs", "nac", "cc", "ran")
 TONE_NAMES = {"": "None", "ctcss": "CTCSS tone (Hz)", "dcs": "DCS code", "nac": "P25 NAC (hex)",
               "cc": "DMR colour code", "ran": "NXDN RAN"}
@@ -230,7 +241,8 @@ def clean_channel(raw: dict, existing: "dict | None" = None) -> dict:
             errs.append(("frequency: " if needed else "input frequency: ") + str(e).replace("not a frequency: ", ""))
     if ch.get("input_hz") and ch.get("input_hz") == ch.get("freq_hz"):
         ch["input_hz"] = None                  # simplex written as a pair
-    mode = text(raw.get("mode"), 12).lower() or "auto"
+    mode = text(raw.get("mode"), 24).lower() or "auto"
+    mode = MODE_ALIASES.get(mode, mode)
     if mode not in MODES:
         errs.append(f"mode: one of {', '.join(MODES)}")
         mode = "auto"
@@ -768,7 +780,7 @@ def export(channels: list, fmt: str) -> str:
                 "DtcsPolarity", "RxDtcsCode", "CrossMode", "Mode", "TStep", "Skip", "Power", "Comment", "URCALL",
                 "RPT1CALL", "RPT2CALL", "DVCODE"]
         mode_out = {"fm": "FM", "wfm": "WFM", "am": "AM", "dmr": "DMR", "p25": "P25", "dstar": "DV", "ysf": "DN",
-                    "usb": "USB", "lsb": "LSB", "cw": "CW", "data": "DIG"}
+                    "usb": "USB", "lsb": "LSB", "cw": "CW", "data": "DIG", "p25cc": "P25", "dmrcc": "DMR"}
         rows = []
         for i, c in enumerate(channels):
             duplex, offset = "", "0.000000"
@@ -870,6 +882,13 @@ class Lookup:
         lo, hi = bisect.bisect_left(keys, f_mhz - half), bisect.bisect_right(keys, f_mhz + half)
         return sorted(((abs(m - f_mhz), side, c) for m, side, c in rows[lo:hi]), key=lambda h: h[0])
 
+    def controls(self) -> list:
+        """[(MHz, kind, channel)] for every channel marked as a trunked system's control channel (a mode in
+        CONTROL_MODES; kind is "p25", "dmr" or "mpt"), lowest frequency first. Output side only."""
+        self._refresh()
+        return [(m, CONTROL_MODES[c.get("mode")], c) for m, side, c in self._data[0]
+                if side == "output" and c.get("mode") in CONTROL_MODES]
+
     def locked(self, f_mhz: float) -> bool:
         self._refresh()
         locked = self._data[2]
@@ -907,6 +926,8 @@ class Lookup:
             x["own_notes"] = c["notes"][:120]
         if c.get("lockout"):
             x["locked_out"] = "locked out in your frequency list: Follow never tunes it"
+        if mode in CONTROL_MODES:
+            x["own_control"] = f"{MODE_NAMES[mode]} in your frequency list: the trunked system is followed on it"
         if side == "input":
             x["repeater_input"] = "the mobile/handheld side of a repeater pair — heard only from close by"
             return f"{c['name']} · keying up nearby", "UNKNOWN", "LIKELY", x

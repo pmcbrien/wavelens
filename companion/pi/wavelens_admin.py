@@ -3112,7 +3112,9 @@ no tones, for one).</p></div>"""
         hidden = "".join(f'<input type="hidden" name="{k}" value="{esc(q.get(k) or "")}">' for k in self.FREQ_FILTERS if q.get(k))
         err = f'<div class="warn"><b>Not saved.</b> {esc(errors)}</div>' if errors else ""
         tone_opts = self.freq_options([(t, freqdb.TONE_NAMES[t]) for t in freqdb.TONE_TYPES], v.get("tone_type") or "")
-        mode_opts = self.freq_options([(m, freqdb.MODE_NAMES[m] + ("" if m in freqdb.LISTEN_MODES or m == "auto" else " (kept for export; heard as Auto)"))
+        mode_opts = self.freq_options([(m, freqdb.MODE_NAMES[m] + ("" if m in freqdb.LISTEN_MODES or m == "auto"
+                                                                   else " (the Scanner follows the system on it)" if m in getattr(freqdb, "CONTROL_MODES", {})
+                                                                   else " (kept for export; heard as Auto)"))
                                        for m in freqdb.MODES], v.get("mode") or "auto")
         service_opts = self.freq_options([(s, s or "Not set") for s in freqdb.SERVICES] +
                                          ([(v["service"], v["service"])] if v.get("service") and v["service"] not in freqdb.SERVICES else []),

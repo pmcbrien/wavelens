@@ -1697,6 +1697,58 @@ def system_public(row) -> bool:
     return is_public_system(who) and not is_federal(who) and not any(w in who.lower() for w in NOT_PUBLIC_WORDS)
 
 
+# "Who uses it" values on the Frequencies tab that say a system has no police / fire / EMS talkgroups.
+OWN_NOT_PUBLIC = ("federal", "airport", "transit / roads", "utility", "security company", "business", "amateur radio",
+                  "marine", "data / telemetry")
+
+
+def own_control(mhz: float, tol_mhz: float = 0.0065):
+    """(exact MHz, kind, channel) when the owner's list marks this frequency, within half a 12.5 kHz step, as a
+    trunked system's control channel (mode P25 / DMR / MPT 1327 control channel on the Frequencies tab; kind is
+    "p25", "dmr" or "mpt"), else None. What the owner typed decides how the hunt decodes the carrier, and that
+    it is tried at all, even where no RadioReference export lists the system (an Australian owner's systems,
+    20 Dec 2026, were nearly all typed in by hand)."""
+    if not OWN:
+        return None
+    try:
+        hits = OWN.near(mhz, 12.5)
+    except Exception:  # noqa: BLE001 - a damaged list never stops the hunt
+        return None
+    kinds = getattr(sys.modules.get("freqdb"), "CONTROL_MODES", None) or {"p25cc": "p25", "dmrcc": "dmr", "mpt1327": "mpt"}
+    for dist, side, c in hits:
+        kind = kinds.get(str(c.get("mode") or ""))
+        if side == "output" and dist <= tol_mhz and kind and isinstance(c.get("freq_hz"), int):
+            return round(c["freq_hz"] / 1e6, 5), kind, c
+    return None
+
+
+def own_controls() -> list:
+    """[(MHz, kind, channel)]: every control channel on the owner's list (see own_control)."""
+    try:
+        return list(OWN.controls()) if OWN and hasattr(OWN, "controls") else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def own_public(c: dict, row=None) -> bool:
+    """Is a system on the owner's list a public-safety one, for the POLICE / FIRE / EMS filter? Its "Who uses
+    it" says so when set; unset, the RadioReference row decides if there is one, and with none it counts as
+    public, as an unlisted system does: a system the owner typed in is never dropped on a guess."""
+    svc = str(c.get("service") or "").strip().lower()
+    if svc:
+        return svc not in OWN_NOT_PUBLIC
+    return system_public(row)
+
+
+def cand_public(mhz: float) -> bool:
+    """system_public for a control-channel candidate by frequency: the owner's list first, then the export."""
+    cc = RR.control_at(mhz) if RR else None
+    own = own_control(mhz)
+    if own is not None:
+        return own_public(own[2], cc[2] if cc else None)
+    return system_public(cc[2] if cc else (RR.site_at(mhz) if RR else None))
+
+
 def rr_doubtful_site(row: dict) -> bool:
     """The list's site for a frequency is a guess when it is far from the phone, or — with no position
     shared — not in the configured county: several sites of a statewide system reuse a frequency, and
@@ -2355,6 +2407,9 @@ def cc_place(mhz: float) -> "float | None":
     cc = RR.control_at(mhz) if RR else None
     if cc:
         return round(cc[0], 5)
+    own = own_control(mhz)
+    if own is not None:
+        return own[0]                        # a control channel on the owner's list is exact too
     raster = 0.0025 if mhz < 300 else 0.00625
     return round(round(mhz / raster) * raster, 5)
 
@@ -3848,7 +3903,14 @@ TRUNK_HOLD_S = 5.0          # a locked trunked system keeps the dongle until it 
 def follow_busy(now: float) -> bool:
     """The current channel keeps the dongle: still tuning, still being probed for a digital sync, just
     tuned, or audio in the last few seconds. A locked trunked system is busy until it has gone quiet for
-    TRUNK_HOLD_S: a conventional hit should not pull the dongle off the system between two calls."""
+    TRUNK_HOLD_S: a conventional hit should not pull the dongle off the system between two calls.
+    A control-channel candidate the hunt is trying keeps it too, until the try has had its time. The probe
+    guard below runs FOLLOW_PROBE_S from the request, but a try waits TRUNK_CC_WAIT_S from the decoder's start,
+    and handing the dongle over can take seconds: a conventional hit took the dongle 9 s into a hunt's first
+    try, before it could show sync (an Australian owner's log, 20 Dec 2026)."""
+    if LISTEN["mode"] in TRUNK_MODES and TRUNK.get("cc_at") and not LISTEN["detected"] \
+            and now - TRUNK["cc_at"] < TRUNK_CC_TRY_S:
+        return True
     if LISTEN["proc"] is None or now - LISTEN["tuned_at"] < FOLLOW_MIN_S or now - LISTEN["last_audio"] < FOLLOW_HANG_S:
         return True
     if LISTEN["mode"] in TRUNK_MODES and LISTEN["detected"] and now - max(LISTEN.get("call_at", 0.0), LISTEN["tuned_at"]) < TRUNK_HOLD_S:
@@ -4217,11 +4279,10 @@ def cc_load():
 
 
 def cc_save(mhz: float, mode: str, system: str) -> None:
-    if TRUNK.get("cats") and RR:
+    if TRUNK.get("cats") and (RR or OWN):
         # POLICE / FIRE / EMS asked for: a utility's or business's system that happened to lock is not
         # the one to come back to first next time
-        cc = RR.control_at(mhz)
-        if not system_public(cc[2] if cc else RR.site_at(mhz)):
+        if not cand_public(mhz):
             return
     best = next((r for r in (TRUNK.get("ranked") or []) if r.get("public", True) or not TRUNK.get("cats")), None)
     if best is not None and abs(best["mhz"] - mhz) > 0.001 and cc_load():
@@ -4264,6 +4325,8 @@ def cc_forget(mhz: float) -> None:
 
 TRUNK_SEEN_S = 180.0        # a site frequency counts as a candidate for this long after its last hit
 TRUNK_CC_WAIT_S = 10.0      # dsd-fme must show a sync on a candidate within this, else the next is tried (rtl_tcp start + sync)
+TRUNK_CC_TRY_S = 25.0       # how long a candidate on trial keeps the dongle from Follow: the wait above, from the
+                            # moment it was asked for, plus the decoder's start (dongle hand-over, rtl_tcp)
 TRUNK_IDLE_S = 30.0         # a locked system with no call for this long: on to the next strongest system (scanner-style)
 TRUNK_MIN_DB = 18.0         # a system is only rotated to when its control channel was this far over the band's floor
 TRUNK_RANK_TTL_S = 15 * 60.0  # the hunt's ranking of nearby systems is re-done after this
@@ -4610,11 +4673,17 @@ def cc_hunt(first: list) -> None:
     # Like a scanner: the strongest steady carrier first, then the next. The RadioReference list only
     # decides how to decode a carrier (P25 / DMR / EDACS) and which ones to skip (LTR can't be followed).
     found.sort(key=lambda c: -c[1])
-    ranked, others, sites_seen, systems_seen = [], [], set(), set()
+    ranked, others, owned, sites_seen, systems_seen = [], [], [], set(), set()
     for m, lvl in found:
         cc = RR.control_at(m) if RR else None
         row = cc[2] if cc else None
-        if RR and (row is None or rr_doubtful_site(row)):
+        # The owner's list marks this as a control channel (P25 / DMR / MPT 1327 on the Frequencies tab): it is
+        # one, decoded as that kind and named from the list, whatever the export says or doesn't. Never read as
+        # some listed site's voice channel and moved to that site's control channel.
+        own = own_control(m)
+        if own is not None and cc is None:
+            row = None
+        elif RR and (row is None or rr_doubtful_site(row)):
             # No control channel listed here, or only a far-away site's (a statewide system reuses its
             # frequencies county to county): a local site that lists this frequency as one of its own
             # channels is the better reading — this carrier is that site's voice channel.
@@ -4623,6 +4692,8 @@ def cc_hunt(first: list) -> None:
                 cc, row = None, alt
         if cc:
             m = cc[0]                        # the listed frequency is exact; the scan's is within a channel
+        elif own is not None:
+            m = own[0]                       # so is the owner's
         elif row is not None and row.get("_freqs"):
             # A steady carrier of a listed site that is not its control channel: one of its voice channels
             # (a busy simulcast keeps several up, often stronger than the control channel). The site is
@@ -4633,7 +4704,7 @@ def cc_hunt(first: list) -> None:
                 heard = [fq for f2, _ in found for fq in ctrl if abs(fq - f2) <= 0.0065]
                 prim = [fq for fq, fl in row["_freqs"] if fl and fl != "a"]
                 m = (heard or prim or ctrl)[0]
-        if not cc and row is None:
+        if not cc and row is None and own is None:
             m = licensed_centre(m) or m       # no list entry: a licence still says the exact channel
         if row is not None and row.get("Mode") == "ltr":
             continue
@@ -4645,33 +4716,40 @@ def cc_hunt(first: list) -> None:
             continue
         if key:
             sites_seen.add(key)
-        modes = trunk_modes(rr_site(row)[2] if row is not None else "p25", row)
+        modes = trunk_modes(own[1] if own is not None else rr_site(row)[2] if row is not None else "p25", row)
         name = f"{key[0]} ({key[1]})" if key and key[0] else ""
         if key and key[0] and row is not None and rr_doubtful_site(row):
             name = key[0]                    # the system is right (it owns the frequency); the site is a guess
-        public = system_public(row)
+        # (the name stays the export's, or none: favourites and ignores are kept by it, so renaming a channel on
+        # the Frequencies tab keeps its star; what is shown and logged is the owner's name, own_system_name)
+        public = own_public(own[2], row) if own is not None else system_public(row)
         local = row is not None and not rr_doubtful_site(row)
-        if local and row.get("_sid"):
+        if (local or own is not None) and row is not None and row.get("_sid"):
             # One site per system, the strongest heard. A wide-area site carries the system's dispatch
             # talkgroups (a bench unit heard a city's police on the countywide simulcast), and every extra
             # site in the rotation is seconds away from the one the calls are on.
             if row["_sid"] in systems_seen:
                 continue
             systems_seen.add(row["_sid"])
-        (ranked if local else others).append({"mhz": m, "lvl": lvl, "modes": modes, "failed_at": 0.0, "ok": False,
-                                              "name": name, "public": public})
+        # A control channel on the owner's list is always in the scan list, never one of the "others" that are
+        # dropped once a listed local system was heard; it doesn't drop the others itself (the owner may have
+        # marked one system of several), and the cap on candidates doesn't cut it.
+        (owned if own is not None else ranked if local else others).append(
+            {"mhz": m, "lvl": lvl, "modes": modes, "failed_at": 0.0, "ok": False, "name": name, "public": public,
+             "own": own is not None})
     # Like a scanner with its sites programmed: when systems the list places in this area were heard,
     # those are the scan list — carriers the list does not know, and other areas' sites, are not tried.
     # Somewhere the list covers nothing that was heard, the strongest carriers are still tried as before.
-    ranked = (ranked or others[:CC_MAX_TRIES * 2])[:CC_MAX_TRIES]
+    ranked = owned + (ranked or others[:CC_MAX_TRIES * 2])[:CC_MAX_TRIES]
+    ranked.sort(key=lambda r: -r["lvl"])
     if TRUNK.get("cats"):
         ranked.sort(key=lambda r: not r.get("public", True))   # POLICE/FIRE/EMS asked for: public-safety systems first
 
-        def allowed(m: float) -> bool:
-            cc = RR.control_at(m) if RR else None
-            return system_public(cc[2] if cc else (RR.site_at(m) if RR else None))
-        tries = [t for t in tries if allowed(t[0])]          # last session's Duke Energy doesn't lead a POLICE scan
+        tries = [t for t in tries if cand_public(t[0])]      # last session's Duke Energy doesn't lead a POLICE scan
     ranked = sys_order(ranked)               # the user's favourites lead, whatever their power
+    # then the control channels on the owner's list that were heard, like the cached one: the owner said
+    # what they are, so they go ahead of carriers that are only steady
+    ranked.sort(key=lambda r: (sys_key(r) not in TRUNK["sys_fav"], not r.get("own")))
     if ranked:
         # the cached / listed candidates only go ahead of the ranking when the sweep actually heard them
         # (and never a system the user ignores)
@@ -4688,7 +4766,24 @@ def cc_hunt(first: list) -> None:
         TRUNK["pos_asked"] = True            # once per run: the phone shows a Share button on the Scanner tab
         listen_status("scanner: share your position (Scanner tab → Share) so the nearest sites are named and far ones skipped")
     if ranked:
-        print("bridge: systems ranked: " + "; ".join(f"{r['mhz']:.4f} (+{r['lvl']:.0f} dB){' ' + r['name'] if r['name'] else ''}" for r in ranked), file=sys.stderr)
+        print("bridge: systems ranked: " + "; ".join(f"{r['mhz']:.4f} (+{r['lvl']:.0f} dB)"
+                                                      + (f" {own_system_name(r['mhz']) or r['name']}" if own_system_name(r['mhz']) or r['name'] else "")
+                                                      + (" [your list]" if r.get("own") else "") for r in ranked), file=sys.stderr)
+    owns = own_controls()
+    if owns:
+        missed = [(f, c) for f, _, c in owns
+                  if CC_BANDS and any(lo <= f < hi for _, lo, hi, _ in CC_BANDS) and all(abs(f - r["mhz"]) > 0.0065 for r in ranked)]
+        if missed and ranked:
+            print("bridge: control-channel hunt: not heard steady, so not tried this time: "
+                  + ", ".join(f"{f:.4f} ({str(c.get('name') or '').strip()[:40]}, your list)" for f, c in missed[:6]), file=sys.stderr)
+    if owns and not ranked:
+        # Nothing heard: the control channels on the owner's list, in case the hunt's floor judgement missed
+        # a weak one (as the export's are below). Not ones the user ignores, and under POLICE / FIRE / EMS only
+        # the public-safety ones.
+        for f, kind, c in owns:
+            if sys_avoided({"mhz": f, "name": ""}) or (TRUNK.get("cats") and not cand_public(f)):
+                continue
+            tries += [(f, md) for md in trunk_modes(kind)]
     if RR and RR.controls and not ranked:
         # Nothing heard: the list's control channels in its own order, in case the hunt's floor
         # judgement missed a weak one.
@@ -4774,7 +4869,7 @@ def cc_drop_analog(cands: list) -> list:
     keep = []
     told = TRUNK.setdefault("analog_told", set())
     for m, lvl in cands:
-        row = rr_listed_analog(m)
+        row = rr_listed_analog(m) if own_control(m) is None else None   # the owner's own word: a control channel
         if row is None:
             keep.append((m, lvl))
             continue
@@ -4892,8 +4987,14 @@ def trunk_prep(mhz: float, mode: str) -> None:
     if row is None and RR:
         row = RR.site_at(mhz)
     TRUNK["system"] = (row.get("Agency/Category") or "") if row else ""
+    own = own_control(mhz)
+    if own is not None and str(own[2].get("name") or "").strip():
+        TRUNK["system"] = str(own[2]["name"]).strip()   # the owner's name for it, as everywhere on this Scanner
     if mode in ("trunke", "trunkd"):
-        TRUNK["map"] = write_trunk_map(TRUNK["site"] or ("?", "?", ""), row) if row is not None else TRUNK.get("map", "")
+        if row is None and own is not None:
+            TRUNK["map"] = ""                # a system only the owner's list knows: no export to build a map from,
+        else:                                # and the last system's map is not this one's
+            TRUNK["map"] = write_trunk_map(TRUNK["site"] or ("?", "?", ""), row) if row is not None else TRUNK.get("map", "")
 
 
 def trunk_next(why: str) -> None:
@@ -4903,6 +5004,7 @@ def trunk_next(why: str) -> None:
         TRUNK["cc_at"] = time.time()
         trunk_prep(nxt, md)
         site = TRUNK["site"] or ("?", "?", "")
+        print(f"bridge: trunked: {why}; next {nxt:.4f} MHz {md}", file=sys.stderr)
         listen_status(f"trunked: {why}; trying {nxt:.4f} MHz ({'QPSK' if md == 'trunkq' else 'C4FM' if md == 'trunk' else md})"
                       + (f" for {site[0]}" if site[0] != "?" else ""))
         listen_start(nxt, md, LISTEN["sq"], 0.0)
@@ -4912,6 +5014,7 @@ def trunk_next(why: str) -> None:
             and trunk_next_system(time.time()):
         pass                                 # on to the next strongest system in the ranking
     else:
+        print(f"bridge: trunked: {why}; no candidates left", file=sys.stderr)
         listen_stop("no control channel found")
         listen_status("trunked: no control channel found nearby — none of the steady carriers synced as P25 or DMR")
 
@@ -4963,6 +5066,8 @@ def follow_hit(obj: dict) -> None:
         return
     if any(lo <= mhz <= hi for lo, hi in FOLLOW_NAMED_ONLY) and not (x.get("lic_mhz") or x.get("rr_agency") or x.get("licensee")):
         return                               # an unnamed low-band carrier is almost always the receiver itself
+    if x.get("own_control"):
+        return                               # a control channel on the owner's list: nothing to play; the hunt follows its system
     if data_channel(x) and not (LISTEN["pages"] and pager_band_ok(mhz)):
         return                               # data, not voice: nothing to hear (a client that reads pages still gets them)
     cats = TRUNK.get("cats")
@@ -5348,6 +5453,37 @@ def listen_busy(dev: str) -> bool:
             or (HUNT["on"] and not HUNT.get("sweeping"))) and LISTEN["dev"] == dev
 
 
+def own_system_name(mhz: float) -> str:
+    """The name the owner gave this frequency on the Frequencies tab, or "". What they typed beats the
+    RadioReference export's name and a learned one, as everywhere else on this Scanner (licensed_label):
+    a system renamed there showed its old name, or none, in the app's Systems nearby (an Australian
+    owner, 19 Dec 2026). Only a channel within half a 12.5 kHz step counts, and only its output side."""
+    if not OWN:
+        return ""
+    try:
+        hits = OWN.near(mhz, 12.5)
+    except Exception:  # noqa: BLE001 - a damaged list never stops the status line
+        return ""
+    for dist, side, c in hits:
+        name = str(c.get("name") or "").strip()
+        if side == "output" and dist <= 0.0065 and name:
+            return name
+    return ""
+
+
+def systems_for_status() -> list:
+    """The ranked systems as the app's Systems nearby shows them. The name shown follows the owner's own
+    list; the key that favourites and ignores are kept by does not, so a rename keeps the star or the ignore."""
+    out = []
+    for r in (TRUNK.get("ranked") or [])[:12]:
+        out.append({"mhz": r["mhz"], "db": round(r["lvl"]),
+                    "name": own_system_name(r["mhz"]) or r.get("name", "")
+                            or TRUNK.get("learned", {}).get(round(r["mhz"], 4), ""),
+                    "skip": time.time() - r["failed_at"] < TRUNK_FAIL_SKIP_S,
+                    "key": sys_key(r), "fav": sys_key(r) in TRUNK["sys_fav"], "avoid": sys_avoided(r)})
+    return out
+
+
 def listen_status(msg: str) -> None:
     on = LISTEN["proc"] is not None
     emit({"t": "status", "msg": msg, "band": state["band"], "mode": state["mode"],
@@ -5362,11 +5498,7 @@ def listen_status(msg: str) -> None:
                      "tg": trunk_call_info() if on and LISTEN["mode"] in TRUNK_MODES else None,
                      "site": trunk_site_info() if on and LISTEN["mode"] in TRUNK_MODES else None,
                      "tgallow": sorted(TRUNK.get("tg_allow") or []),
-                     "systems": [{"mhz": r["mhz"], "db": round(r["lvl"]),
-                                  "name": r.get("name", "") or TRUNK.get("learned", {}).get(round(r["mhz"], 4), ""),
-                                  "skip": time.time() - r["failed_at"] < TRUNK_FAIL_SKIP_S,
-                                  "key": sys_key(r), "fav": sys_key(r) in TRUNK["sys_fav"], "avoid": sys_avoided(r)}
-                                 for r in (TRUNK.get("ranked") or [])[:12]],
+                     "systems": systems_for_status(),
                      "sysfav": sorted(TRUNK["sys_fav"]), "sysavoid": sorted(TRUNK["sys_avoid"]),
                      "cats": sorted(TRUNK.get("cats") or []),
                      "unlisted": TRUNK.get("unlisted", "mute"), "interop": TRUNK.get("interop", "other"),
@@ -6619,6 +6751,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                         if cc:
                             a, s, _ = rr_site(cc[2])
                             name = f"{a} ({s})" if s != "?" and not rr_doubtful_site(cc[2]) else a
+                        name = own_system_name(mhz) or name     # the owner's own name for it wins
                         nac = getattr(p, "nac", "")
                         if name == "nearest system" and nac:
                             name = f"unlisted P25 system (NAC {nac})"   # not in the RadioReference pack: named by its NAC

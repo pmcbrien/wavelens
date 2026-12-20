@@ -69,6 +69,13 @@ The **Frequencies** page is where you keep the channels you care about. What the
   A hit on a channel's repeater input says *keying up nearby*.
 - **Mode.** Listen and Follow tune the channel in the mode you set (FM, AM, DMR, P25, NXDN) instead of working it out.
   The list also takes Wide FM, USB, LSB, CW, D-STAR, System Fusion and Data as labels; those, and *Auto*, leave the mode to the Scanner.
+- **Trunked control channels.** Set the mode to *P25 trunked control channel*, *DMR trunked control channel* or
+  *MPT 1327 trunked control channel* for a system's control channel. When the control-channel hunt hears a steady carrier
+  there it follows the system on it, decoded as that kind and named from your list, even with no RadioReference export
+  for the system; when it hears nothing steady at all, it tries your control channels anyway. Follow does not stop on
+  these channels to play them. Under the app's police / fire / EMS filter, a system you list counts as public safety unless
+  *Who uses it* says otherwise (Business, Utility, Security company, Transit / roads, Airport, Federal, Amateur radio,
+  Marine or Data / telemetry).
 - **Lockout.** Follow never stops on a channel you lock out: a pager, a busy repeater, a data channel. This adds to the
   lockout list in the app; neither replaces the other.
 
