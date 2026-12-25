@@ -312,8 +312,10 @@ def clean_channel(raw: dict, existing: "dict | None" = None) -> dict:
 
 
 def dedupe_key(ch: dict) -> tuple:
-    """Two entries are the same channel when frequency and tone or code agree."""
-    return (ch["freq_hz"], ch.get("tone_type") or "", ch.get("tone") or "")
+    """Two entries are the same channel when frequency, repeater input and tone or code all agree. A
+    repeater and its talkaround share the output frequency and the tone, but only the repeater has an input,
+    so the two are separate channels."""
+    return (ch["freq_hz"], ch.get("input_hz") or 0, ch.get("tone_type") or "", ch.get("tone") or "")
 
 
 # ---------------------------------------------------------------- the store

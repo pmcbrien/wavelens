@@ -287,3 +287,24 @@ class FreqdbMarksControlChannels(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExportKeepsTheLookupName(Base):
+    """A system the export knows, renamed on the Frequencies tab: talkgroups are still looked up by the export's
+    name (QA, 20 Dec 2026), while the owner's name is the one shown. Invented systems."""
+
+    def setUp(self):
+        super().setUp()
+        self.b.RR = FakeRR(426.3125)
+        self.b.OWN.chans.append(chan(426.3125, "My water system", "p25cc"))
+
+    def test_lookup_name_stays_the_exports(self):
+        self.b.trunk_prep(426.3125, "trunk")
+        self.assertEqual(self.b.TRUNK["system"], "Example Water Authority")
+        self.assertEqual(self.b.TRUNK["label"], "My water system")
+
+    def test_only_the_owners_list_knows_it(self):
+        self.b.RR = None
+        self.b.trunk_prep(416.2375, "trunkp")
+        self.assertEqual(self.b.TRUNK["system"], "Example Fleet MPT")
+        self.assertEqual(self.b.TRUNK["label"], "Example Fleet MPT")

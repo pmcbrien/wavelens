@@ -715,6 +715,10 @@ def hw_inventory() -> dict:
                 tool = ln.split()[1] if len(ln.split()) > 1 else ""
                 return {"rtl_433": "sensors", "rtl_power": "sweep", "rtl_fm": "listen", "rtl_tcp": "listen"}.get(
                     os.path.basename(tool), os.path.basename(tool) or "busy")
+        # the sweeper's rtl_power ends and starts again every few seconds: between two runs it is still sweeping,
+        # and saying "free" there made the admin page's Status flick that dongle amber ("idle")
+        if sn and any(sn in d for d in SWEEP_DEVS):
+            return "sweep"
         return "free"
     hw = {"rtl": [{"serial": sn, "role": role(sn)} for sn in rtls], "hackrf": hackrf, "esp32": esp,
           "listen_dev": LISTEN.get("dev") or ""}
@@ -2878,7 +2882,7 @@ def spawn(cmd: str):
             tail.append(ln)
             log_line(f"{tool}: {ln}")
     threading.Thread(target=drain, daemon=True).start()
-    p.started_at, p.err_tail = time.time(), tail
+    p.started_at, p.err_tail = time.monotonic(), tail
     return p
 
 
@@ -2890,10 +2894,10 @@ def reap(p, cmd: str, planned: bool = False) -> None:
         return
     if p.returncode == -15:
         return                                  # we stopped it (a listen took the dongle): not a failure
-    if time.time() - p.started_at < 10:
+    if time.monotonic() - p.started_at < 10:
         time.sleep(0.2)                         # let the drain thread catch the last lines
         why = " | ".join(p.err_tail) or "no message"
-        print(f"bridge: {cmd.split()[0]} exited after {time.time() - p.started_at:.1f} s (code {p.returncode}): {why}",
+        print(f"bridge: {cmd.split()[0]} exited after {time.monotonic() - p.started_at:.1f} s (code {p.returncode}): {why}",
               file=sys.stderr)
 
 
@@ -2904,7 +2908,7 @@ def run_once(cmd: str, handler, planned: bool = False, stop_when=None, stall_s: 
     p = spawn(cmd)
     if p is None:
         return False
-    p.last_line = time.time()
+    p.last_line = time.monotonic()
     state = {"stalled": False}
     if stop_when is not None or stall_s:
         def watch():
@@ -2912,14 +2916,14 @@ def run_once(cmd: str, handler, planned: bool = False, stop_when=None, stall_s: 
                 if stop_when is not None and stop_when():
                     p.terminate()
                     return
-                if stall_s and time.time() - p.last_line > stall_s:
+                if stall_s and time.monotonic() - p.last_line > stall_s:
                     state["stalled"] = True
                     p.kill()
                     return
                 time.sleep(0.2)
         threading.Thread(target=watch, daemon=True).start()
     for line in p.stdout:
-        p.last_line = time.time()
+        p.last_line = time.monotonic()
         handler(line)
     stopped = stop_when is not None and stop_when()
     reap(p, cmd, planned or stopped or state["stalled"])
@@ -2927,7 +2931,7 @@ def run_once(cmd: str, handler, planned: bool = False, stop_when=None, stall_s: 
         # A tool that exits at once (its dongle gone, or not opening) waits 1, 2, 4 … 30 s before the next
         # try instead of being restarted every second for as long as the dongle is away.
         key = (radio_power.device_of(cmd) if radio_power else "") or cmd.split()[0]
-        pause = QUICK.after(key, time.time() - p.started_at)
+        pause = QUICK.after(key, time.monotonic() - p.started_at)
         if pause:
             time.sleep(pause)
     if state["stalled"]:
@@ -3277,7 +3281,7 @@ def feed_hackrf(range_mhz: str, bin_hz: int, lna: int = 32, vga: int = 20, mask:
         sw.quiet_until = time.time() + (FLOOR_WARM_S if rng == range_mhz else 8.0)
         print(f"bridge: hackrf_sweep {rng} MHz" + (f" (parked: {park})" if park in PARK_RANGES else ""), file=sys.stderr)
 
-        p.last_line = time.time()
+        p.last_line = time.monotonic()
 
         def watch(proc=p, was=park):
             while proc.poll() is None:
@@ -3290,7 +3294,7 @@ def feed_hackrf(range_mhz: str, bin_hz: int, lna: int = 32, vga: int = 20, mask:
                     return
                 # A HackRF behind a busy USB hub can stop streaming without hackrf_sweep exiting: the radio
                 # sits on one frequency and nothing is reported. Kill it and start over.
-                if time.time() - proc.last_line > HACKRF_STALL_S:
+                if time.monotonic() - proc.last_line > HACKRF_STALL_S:
                     print(f"bridge: hackrf_sweep stalled (no data for {HACKRF_STALL_S:.0f} s); restarting", file=sys.stderr)
                     proc.kill()
                     return
@@ -3298,7 +3302,7 @@ def feed_hackrf(range_mhz: str, bin_hz: int, lna: int = 32, vga: int = 20, mask:
 
         threading.Thread(target=watch, daemon=True).start()
         for line in p.stdout:
-            p.last_line = time.time()
+            p.last_line = time.monotonic()
             sw.row(line)
         reap(p, cmd, planned=digital_listen())
         if state.get("park", "off") == park and not digital_listen():
@@ -3620,7 +3624,7 @@ def calls_tick(now: float) -> None:
     if sig == LISTEN.get("calls_sig") or now - LISTEN.get("calls_at", 0.0) < 2.0:
         return
     LISTEN["calls_sig"], LISTEN["calls_at"] = sig, now
-    emit({"t": "calls", "system": TRUNK.get("system", ""), "list": calls})
+    emit({"t": "calls", "system": TRUNK.get("label") or TRUNK.get("system", ""), "list": calls})
 
 
 VOICE_REGROUP_RE = re.compile(r"Group Regroup Channel User \(LCGRGR\)\s*SG:\s*(\d+);\s*SRC:\s*(\d+)")
@@ -4063,6 +4067,25 @@ def tg_system_covered() -> bool:
     return bool(name) and any(rr_same_system(n, name) for n in RR.tg_systems)
 
 
+TG_CATS = ("police", "fire", "ems", "other")
+
+
+def parse_tg_cats(raw) -> "set[str]":
+    """The app's category filter as a set of TG_CATS keys; empty = every talkgroup.
+    Phones send a list (["fire", "ems"]); one picked category may also come as a plain string ("police")
+    or a comma-separated one ("fire,ems"), so an app that sends a single value still works. Unknown names
+    are dropped."""
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        items = [raw]
+    return {str(c).strip().lower() for c in items if str(c).strip().lower() in TG_CATS}
+
+
 def tg_muted_by_category(tg: int, cat: str) -> bool:
     """The POLICE / FIRE / EMS / OTHER filter's verdict on a call. A listed talkgroup is muted when its
     category is not one chosen. An unlisted one is muted too when the export covers this system (it then
@@ -4176,6 +4199,9 @@ def trunk_call_info():
         return None
     tg = int(m.group(1))
     info = {"n": tg}
+    cat = tg_category(tg)
+    if cat:
+        info["cat"] = cat                    # police | fire | ems | other: the apps show its picture, muted or not
     ms = re.search(r" (?:from|· unit) (\d+)", LISTEN.get("call") or "")
     if ms:
         info["unit"] = int(ms.group(1))      # the radio that is talking, as the site sent it
@@ -4332,13 +4358,75 @@ TRUNK_MIN_DB = 18.0         # a system is only rotated to when its control chann
 TRUNK_RANK_TTL_S = 15 * 60.0  # the hunt's ranking of nearby systems is re-done after this
 TRUNK_FAIL_SKIP_S = 10 * 60.0 # a carrier that gave no sync is not retried for this long
 TRUNK_PROBE_QUIET_S = 45.0    # a system that has never locked here is only tried after this long without a call
+TRUNK_UNPROVEN_S = 45.0       # a locked carrier that has never carried a call here is left after this long
+TRUNK_CTRL_FRESH_S = 30.0     # control-channel traffic this recent means the carrier really is a control channel
 
 
-def trunk_next_system(now: float, force: bool = False) -> bool:
+def trunk_key(mhz: float) -> float:
+    return round(mhz, 3)
+
+
+def trunk_called(mhz: float) -> bool:
+    """A call has been seen on the system at this control channel since the bridge started (heard or muted)."""
+    return trunk_key(mhz) in (TRUNK.get("called") or {})
+
+
+def trunk_silent_at(mhz: float) -> float:
+    """When this carrier was last left for carrying no call (0.0 = never)."""
+    return (TRUNK.get("silent") or {}).get(trunk_key(mhz), 0.0)
+
+
+def trunk_mark_called(mhz: float, mode: str, now: float) -> None:
+    """The first call on a carrier is what proves it is a system worth staying on and coming back to: only then
+    is it remembered as the control channel that worked (cc_save). A sync alone is not proof: on 18 Dec 2026 a
+    steady 160.0050 MHz carrier (+12 dB) synced once, was "locked", saved, and held the scanner for 45 minutes
+    without a call while the system that had been carrying calls sat untried at +15 dB."""
+    first = not trunk_called(mhz)
+    TRUNK.setdefault("called", {})[trunk_key(mhz)] = now
+    (TRUNK.get("silent") or {}).pop(trunk_key(mhz), None)
+    if first:
+        cc_save(mhz, mode, TRUNK.get("system", ""))
+
+
+def trunk_leave_silent(now: float) -> bool:
+    """No call, no stay. The locked carrier has had TRUNK_UNPROVEN_S and never carried a call here, so the
+    scanner goes to any other system heard, however weak, and this one is passed over for TRUNK_FAIL_SKIP_S and
+    forgotten as the control channel to come back to. A carrier with neither calls nor control-channel traffic
+    (a bare sync on a data or paging carrier) is not a system at all: hunts pass it over too, and with nowhere
+    else to go it is dropped. A real but quiet control channel with nowhere else to go is stayed on.
+    True when this handled the tick."""
+    if TRUNK.get("hold") or HUNT["on"]:
+        return False                         # held by the user, or a hunt is about to decide anyway
+    mhz, mode = LISTEN["mhz"], LISTEN["mode"]
+    ctrl = mode not in ("trunk", "trunkq", "trunkd") \
+        or now - getattr(LISTEN["proc"], "ctrl_at", 0.0) < TRUNK_CTRL_FRESH_S
+    if not ctrl:
+        TRUNK.setdefault("silent", {})[trunk_key(mhz)] = now
+    print(f"bridge: listen: {mhz:.4f} MHz locked for {max(TRUNK_UNPROVEN_S, TRUNK_IDLE_S):.0f} s without a call"
+          + ("" if ctrl else " or any control-channel traffic") + ": not staying", file=sys.stderr)
+    went = trunk_next_system(now, any_level=True)
+    if went and abs(LISTEN["mhz"] - mhz) > 0.001:
+        cc_forget(mhz)                       # tuned elsewhere: skipped in the rotation for a while, not come back to first
+        return True
+    if went:
+        return True                          # the ranking was stale: a fresh hunt is deciding
+    if ctrl:
+        LISTEN["locked_at"] = now            # the only system there is, and a real control channel: look again later
+        listen_status(f"trunked: {mhz:.4f} MHz has carried no call yet; staying on it (the only system nearby)")
+        return True
+    cc_forget(mhz)
+    listen_status(f"trunked: {mhz:.4f} MHz carries no calls and no control channel: not a system; leaving it")
+    follow_leave(now, f"no call and no control channel on {mhz:.4f} MHz")
+    return True
+
+
+def trunk_next_system(now: float, force: bool = False, any_level: bool = False) -> bool:
     """Scanner behaviour on a quiet system: the next strongest steady carrier from the last hunt that
     isn't the one we're on and hasn't just failed to sync. Round-robin back to the strongest when the
     list is exhausted; a fresh hunt when the ranking is stale. False if there is nothing else to try.
-    force: the phone's Skip — go even if the system is held or busy."""
+    force: the phone's Skip — go even if the system is held or busy.
+    any_level: the system being left has never carried a call — a weak system that might is better than this
+    one, so the TRUNK_MIN_DB floor and the "only proven systems between calls" rule don't apply."""
     if TRUNK.get("hold") and not force:
         return True                              # held: stay; "True" so the caller doesn't drop the listen
     ranked = TRUNK.get("ranked") or []
@@ -4355,7 +4443,7 @@ def trunk_next_system(now: float, force: bool = False) -> bool:
         if r["mhz"] == cur:
             r["ok"] = True
     others = [r for r in ranked if abs(r["mhz"] - cur) > 0.001 and now - r["failed_at"] > TRUNK_FAIL_SKIP_S
-              and r["lvl"] >= TRUNK_MIN_DB               # weak carriers are not worth leaving a system for
+              and (any_level or r["lvl"] >= TRUNK_MIN_DB)   # weak carriers are not worth leaving a system for
               and not sys_avoided(r)]                    # nor is one the user ignores
     if TRUNK.get("cats") and any(r.get("public", True) for r in others):
         # POLICE / FIRE / EMS asked for: a utility, airport or business system has no such talkgroups —
@@ -4364,7 +4452,7 @@ def trunk_next_system(now: float, force: bool = False) -> bool:
     if not others:
         return False
     quiet = now - max(LISTEN.get("chan_at", 0.0), LISTEN.get("call_at", 0.0))
-    if not force and quiet < TRUNK_PROBE_QUIET_S:
+    if not force and not any_level and quiet < TRUNK_PROBE_QUIET_S:
         # Leaving costs seconds, and trying a carrier that turns out to have no control channel costs
         # many more: between calls on a working system, only systems that have locked here before are
         # worth the trip. The untried ones wait for a longer silence.
@@ -4735,7 +4823,7 @@ def cc_hunt(first: list) -> None:
         # dropped once a listed local system was heard; it doesn't drop the others itself (the owner may have
         # marked one system of several), and the cap on candidates doesn't cut it.
         (owned if own is not None else ranked if local else others).append(
-            {"mhz": m, "lvl": lvl, "modes": modes, "failed_at": 0.0, "ok": False, "name": name, "public": public,
+            {"mhz": m, "lvl": lvl, "modes": modes, "failed_at": trunk_silent_at(m), "ok": False, "name": name, "public": public,
              "own": own is not None})
     # Like a scanner with its sites programmed: when systems the list places in this area were heard,
     # those are the scan list — carriers the list does not know, and other areas' sites, are not tried.
@@ -4753,12 +4841,15 @@ def cc_hunt(first: list) -> None:
     if ranked:
         # the cached / listed candidates only go ahead of the ranking when the sweep actually heard them
         # (and never a system the user ignores)
-        heard = [t for t in tries if any(abs(t[0] - r["mhz"]) < 0.002 and not sys_avoided(r) for r in ranked)]
+        heard = [t for t in tries if any(abs(t[0] - r["mhz"]) < 0.002 and not sys_avoided(r) for r in ranked)
+                 and time.time() - trunk_silent_at(t[0]) > TRUNK_FAIL_SKIP_S]
         tries = heard
     # POLICE / FIRE / EMS asked for and a public-safety system was heard: a utility's or a business's
     # system is not tried at all (the rotation skips them the same way); with none heard, they still are.
     wanted = [r for r in ranked if r.get("public", True)] if TRUNK.get("cats") else ranked
     for r in (wanted or ranked):
+        if time.time() - trunk_silent_at(r["mhz"]) <= TRUNK_FAIL_SKIP_S:
+            continue                         # just left for carrying no call: listed, not tried again yet
         if not sys_avoided(r):               # ignored: stays in the list the phone shows, is not tried
             tries += [(r["mhz"], md) for md in r["modes"]]
     TRUNK["ranked"], TRUNK["ranked_at"] = ranked, time.time()
@@ -4988,8 +5079,13 @@ def trunk_prep(mhz: float, mode: str) -> None:
         row = RR.site_at(mhz)
     TRUNK["system"] = (row.get("Agency/Category") or "") if row else ""
     own = own_control(mhz)
-    if own is not None and str(own[2].get("name") or "").strip():
-        TRUNK["system"] = str(own[2]["name"]).strip()   # the owner's name for it, as everywhere on this Scanner
+    own_name = str(own[2].get("name") or "").strip() if own is not None else ""
+    # TRUNK["system"] is what the export's talkgroups are looked up by, so it keeps the export's name whenever
+    # the export knows the system: a name typed on the Frequencies tab there left every talkgroup unnamed and
+    # the POLICE / FIRE / EMS filter guessing (QA, 20 Dec 2026). The owner's name is what is shown (label).
+    if own_name and row is None:
+        TRUNK["system"] = own_name           # only the owner's list knows it: nothing to look up by anyway
+    TRUNK["label"] = own_name or TRUNK["system"]
     if mode in ("trunke", "trunkd"):
         if row is None and own is not None:
             TRUNK["map"] = ""                # a system only the owner's list knows: no export to build a map from,
@@ -5172,6 +5268,7 @@ def trunk_resume() -> bool:
         TRUNK["tries"], TRUNK["cc_at"] = [], time.time()
         if last[2]:
             TRUNK["system"] = last[2]
+            TRUNK["label"] = own_system_name(last[0]) or last[2]
         listen_start(last[0], last[1], LISTEN["sq"], 0.0)
         return True
     site, cands = trunk_candidates(None)
@@ -5431,6 +5528,10 @@ def _follow_tick(now: float) -> None:
             if not trunk_next_system(now):
                 follow_leave(now, "encrypted system")
             return
+        if LISTEN["detected"] and not trunk_called(LISTEN["mhz"]) \
+                and now - (LISTEN.get("locked_at") or LISTEN["chan_at"]) >= max(TRUNK_UNPROVEN_S, TRUNK_IDLE_S) \
+                and trunk_leave_silent(now):
+            return
         if LISTEN["detected"] and now - max(LISTEN["chan_at"], LISTEN.get("call_at", 0.0)) >= TRUNK_IDLE_S:
             if not trunk_next_system(now):
                 follow_leave(now, f"no call on the trunked system for {TRUNK_IDLE_S:.0f} s")
@@ -5492,7 +5593,7 @@ def listen_status(msg: str) -> None:
                      "call": LISTEN["call"] if on else "",
                      "sq": LISTEN["sq"], "autosq": bool(LISTEN.get("autosq", True)), "follow": bool(LISTEN["follow"]),
                      "lockout": LISTEN["lockout"],
-                     "system": (TRUNK.get("system") or "") if on and LISTEN["mode"] in TRUNK_MODES else "",
+                     "system": (TRUNK.get("label") or TRUNK.get("system") or "") if on and LISTEN["mode"] in TRUNK_MODES else "",
                      "hold": bool(TRUNK.get("hold")), "tglock": int(TRUNK.get("tg_lock") or 0), "idle": TRUNK_IDLE_S,
                      "tgavoid": sorted(TRUNK.get("tg_avoid") or []),
                      "tg": trunk_call_info() if on and LISTEN["mode"] in TRUNK_MODES else None,
@@ -6239,6 +6340,14 @@ MPT_STEP = float(os.environ.get("WAVELENS_MPT_STEP", "12.5") or 12.5)
 MOTO_BAND = "800"           # --moto-band: 800 | 800r | 800s | 900 | obt:base:spacing:offset
 
 
+def smartnet_busy(cc_mhz: float, now: float) -> None:
+    """A Type II or MPT 1327 grant (played, encrypted, data, or on a channel with no plan) is a call on the
+    system: the Follow idle clock restarts, and the carrier counts as one that carries calls. Without it, no call
+    was ever seen here, so Follow left a busy system after TRUNK_IDLE_S and "no call, no stay" passed it over."""
+    LISTEN["call_at"] = now
+    trunk_mark_called(cc_mhz, LISTEN.get("mode") or "trunkm", now)
+
+
 def serve_smartnet(cc_mhz: float, sq: int, gen: int, mpt: bool = False) -> None:
     """Follow a Motorola Type II system. rtl_fm demodulates the control channel (narrow FM, discriminator
     out) into smartnet.py, which prints grants as JSON lines. On a group grant the control-channel rtl_fm
@@ -6319,6 +6428,7 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int, mpt: bool = False) -> None:
                 chunk = cur["voice"].stdout.read(LISTEN_FRAME * 2) if r else b""
                 if len(chunk) == LISTEN_FRAME * 2:
                     LISTEN["last_audio"] = now
+                    LISTEN["call_at"] = now          # an MPT 1327 conversation can run past TRUNK_IDLE_S
                     LISTEN["seq"] = (LISTEN["seq"] + 1) & 0xFF
                     try:
                         aout.put_nowait(enc.frame(LISTEN["seq"], chunk))
@@ -6371,6 +6481,7 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int, mpt: bool = False) -> None:
             if mpt and (ev.get("data") or not ev.get("mhz")):
                 # a data call, or a channel number with no plan to turn it into a frequency: shown, not tuned
                 p.call, p.call_at = f"TG {int(ev.get('tg') or 0)} · " + ("data" if ev.get("data") else f"channel {ev.get('chan')}"), now
+                smartnet_busy(cc_mhz, now)
                 if not ev.get("data") and not told["plan"]:
                     told["plan"] = True
                     listen_status(f"MPT 1327: calls are on channel numbers this Pi has no frequency plan for "
@@ -6381,11 +6492,13 @@ def serve_smartnet(cc_mhz: float, sq: int, gen: int, mpt: bool = False) -> None:
             tg = int(ev.get("tg") or 0)
             if ev.get("enc"):
                 p.call, p.call_at = f"TG {tg} · encrypted", now
+                smartnet_busy(cc_mhz, now)
                 continue
             if not tg or locked_out(float(ev["mhz"])):
                 continue
             # Talkgroup only; the source radio ID in a grant is never kept or shown.
             p.call, p.call_at = f"TG {tg}", now
+            smartnet_busy(cc_mhz, now)
             cur["tg"], cur["mhz"], cur["since"] = tg, float(ev["mhz"]), now
             stop_cc()
             if start_voice(cur["mhz"]):
@@ -6693,6 +6806,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                         # one journal line per call: which talkgroup, and whether it was heard or muted
                         print(f"bridge: listen: call on {mhz:.4f} MHz: {call}", file=sys.stderr)
                     LISTEN["call_at"] = now                     # the system is busy: the idle timer restarts
+                    trunk_mark_called(mhz, mode, now)
                 elif LISTEN["call"]:                            # the call ended
                     LISTEN["call"] = ""
                     LISTEN["mute"] = False
@@ -6704,6 +6818,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                     # call is taken the moment it is granted, rather than leaving for another system or
                     # a conventional channel and paying the seconds it takes to come back.
                     LISTEN["call_at"] = now
+                    trunk_mark_called(mhz, mode, now)
                 if mode in TRUNK_GROUPS_MODES and LISTEN["detected"] and (not active or LISTEN["mute"]) \
                         and now - LISTEN.get("blocked_at", now) > 20.0:
                     # The filter (or the system's name, and with it its talkgroup list) changed since the
@@ -6734,6 +6849,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                         time.sleep(0.5)
                         continue                 # P25p1 with voice frames: give a TSBK three seconds to show before deciding
                     LISTEN["detected"] = sync
+                    LISTEN["locked_at"] = now
                     if TRUNK["cc_at"] and (not cc_sync_ok(sync, mode) or voice_only):
                         if voice_only:
                             sync = f"{sync} voice (HDU/LDU, no TSBK)"
@@ -6751,13 +6867,17 @@ def _serve_listen(req: tuple, gen: int) -> None:
                         if cc:
                             a, s, _ = rr_site(cc[2])
                             name = f"{a} ({s})" if s != "?" and not rr_doubtful_site(cc[2]) else a
-                        name = own_system_name(mhz) or name     # the owner's own name for it wins
                         nac = getattr(p, "nac", "")
                         if name == "nearest system" and nac:
                             name = f"unlisted P25 system (NAC {nac})"   # not in the RadioReference pack: named by its NAC
-                        TRUNK.setdefault("learned", {})[round(mhz, 4)] = name
-                        cc_save(mhz, mode, name)
-                        TRUNK["system"] = name
+                        mine = own_system_name(mhz)
+                        if mine and not cc and site[0] == "?":
+                            name = mine                  # no export names it: the owner's name is the only one
+                        TRUNK.setdefault("learned", {})[round(mhz, 4)] = mine or name   # shown in Systems nearby
+                        if trunk_called(mhz):            # proven by a call before; a new carrier is saved on its first call
+                            cc_save(mhz, mode, name)
+                        TRUNK["system"] = name           # what talkgroups are looked up by (see trunk_prep)
+                        TRUNK["label"] = mine or name    # what is shown: the owner's own name wins there
                         TRUNK["tg_seen"] = []
                         LISTEN["call_at"] = now          # the 5 s quiet clock starts at the lock, not at the tune
                         listen_status(f"trunked: locked onto the control channel {mhz:.4f} MHz ({sync}, "
@@ -7143,7 +7263,7 @@ def feed_rtl433_child(dev: str, extra: str = "") -> None:
             line = line.strip()
             if line.startswith("{"):
                 feed_rtl433(line)
-        ran = time.time() - getattr(p, "started_at", time.time())
+        ran = time.monotonic() - getattr(p, "started_at", time.monotonic())
         reap(p, cmd)
         fails = 0 if ran > 60 else fails + 1          # a run that dies within a minute, again and again: slow down
         time.sleep(rtl433_retry_s(fails))
@@ -7978,7 +8098,7 @@ def run_peripheral(name: str) -> None:
                     listen_resolve(LISTEN["mode"], "talkgroup hold " + ("on" if TRUNK["tg_lock"] else "off"))
             elif str(cmd.get("v") or "") == "cats":
                 # category filter from the phone's POLICE / FIRE / EMS / OTHER buttons; [] = everything
-                cats = {str(c).lower() for c in (cmd.get("cats") or []) if str(c).lower() in ("police", "fire", "ems", "other")}
+                cats = parse_tg_cats(cmd.get("cats"))
                 TRUNK["cats"] = cats
                 # optional, alongside the buttons: what to do with unlisted talkgroups, and where Interop counts
                 if str(cmd.get("unlisted") or "").lower() in ("mute", "play"):
@@ -8041,6 +8161,7 @@ def run_peripheral(name: str) -> None:
                 except (TypeError, ValueError):
                     want = 0.0
                 r = next((r for r in TRUNK.get("ranked") or [] if abs(r["mhz"] - want) <= 0.001), None)
+                (TRUNK.get("silent") or {}).pop(trunk_key(want), None)
                 if r is not None:
                     r["failed_at"] = 0.0
                     TRUNK["tries"], TRUNK["cc_at"] = [(r["mhz"], md) for md in r["modes"][1:]], time.time()

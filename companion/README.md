@@ -240,7 +240,7 @@ a fake cell tower from a real one, so the bridge never claims to.
 
 **Parked for body cams & radios.** *More → Companion radio → Park for body cams & radios*
 trades breadth for speed. An ESP32 keeps BLE on and parks Wi-Fi on channels 1 · 6 · 11 (each
-revisited every 0.75 s instead of every 3.25 s), which is where body-cam and in-car-video hotspots
+revisited every 0.75 s instead of every 1 s while hopping, 1.5 s on a dual-band board), which is where body-cam and in-car-video hotspots
 and the BLE advertisements of body cams and radio accessories are caught. A HackRF bridge stops the
 full sweep and stays on **796–816 MHz** — 700 MHz public-safety mobile and 800 MHz repeater inputs,
 where handhelds and car radios transmit — so a radio keying up nearby shows on the pass it happens

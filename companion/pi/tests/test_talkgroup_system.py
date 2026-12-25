@@ -115,6 +115,32 @@ class TalkgroupSystem(unittest.TestCase):
         b.TRUNK["cats"] = set()
         self.assertFalse(verdict(1040))                  # no filter: everything plays
 
+    def test_several_categories_at_once(self):
+        """The phone can pick several categories together (FIRE + EMS): each picked one plays, the rest mute."""
+        b = self.b
+        self.follow("Lake County", "23")
+        verdict = lambda tg: b.tg_muted_by_category(tg, b.tg_category(tg))
+        b.TRUNK["cats"] = b.parse_tg_cats(["fire", "ems"])
+        self.assertFalse(verdict(1801))                  # fire: heard
+        self.assertFalse(verdict(1802))                  # hospital (ems): heard
+        self.assertTrue(verdict(1805))                   # police: muted
+        self.assertTrue(verdict(1803))                   # shared tactical counts as other: muted
+        b.TRUNK["cats"] = b.parse_tg_cats(["police", "fire", "ems"])
+        self.assertFalse(verdict(1805))
+        self.assertFalse(verdict(1801))
+        self.assertTrue(verdict(1803))
+
+    def test_category_message_shapes(self):
+        """A list is what phones send; one category as a plain or comma-separated string still works."""
+        b = self.b
+        self.assertEqual(b.parse_tg_cats(["Fire", "ems", "bogus"]), {"fire", "ems"})
+        self.assertEqual(b.parse_tg_cats(["police"]), {"police"})
+        self.assertEqual(b.parse_tg_cats("police"), {"police"})          # not split into letters
+        self.assertEqual(b.parse_tg_cats("fire, ems"), {"fire", "ems"})
+        self.assertEqual(b.parse_tg_cats([]), set())                     # [] = every talkgroup
+        self.assertEqual(b.parse_tg_cats(None), set())
+        self.assertEqual(b.parse_tg_cats(""), set())
+
     def test_police_means_law_tags_only(self):
         """Seen on the Windows app and the Pi: POLICE played fire, hospital and shared tactical talkgroups.
         "law" matched inside "Clawson" and "Lawrence", and Multi-* tags counted as police."""

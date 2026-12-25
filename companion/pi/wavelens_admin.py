@@ -3255,7 +3255,7 @@ the bandwidth is read from it. The position is the transmitter's, in decimal deg
 <table><tr><th>File</th><td>{esc(got['name'])} <span class="mut">read as {esc(freqdb.IMPORT_FORMATS.get(got['format'], "what the Scanner already uses"))}</span></td></tr>
 <tr><th>Channels readable</th><td><b>{len(got['channels'])}</b>{f' <span class="mut">({got["repeats"]} repeated in the file, counted once)</span>' if got['repeats'] else ''}</td></tr>
 <tr><th>New to your list</th><td><b>{len(got['channels']) - dup}</b></td></tr>
-<tr><th>Already in your list</th><td>{dup} <span class="mut">(same frequency and tone)</span></td></tr></table>{problems}
+<tr><th>Already in your list</th><td>{dup} <span class="mut">(same frequency, input and tone)</span></td></tr></table>{problems}
 <div class="scroll"><table class="list"><tr><th>MHz</th><th>Name</th><th>Mode</th><th>Tone / code</th><th>Group</th></tr>{sample}</table></div>
 {f'<p class="mut">… and {len(got["channels"]) - 15} more</p>' if len(got['channels']) > 15 else ''}
 <form method="post" action="/frequencies">{csrf_field(sess)}
@@ -3434,8 +3434,9 @@ survives a lost SD card, export the list and keep the file.</p>
                 raise
             twin = next((c for c in doc["channels"] if c is not old and freqdb.dedupe_key(c) == freqdb.dedupe_key(ch)), None)
             if twin is not None:
-                problem["text"] = (f"{freqdb.mhz(ch['freq_hz'])} MHz with that tone is already in your list as “{twin['name']}”. "
-                                   "Edit that one, or give this one its own tone or code.")
+                kind = f"input {freqdb.mhz(ch['input_hz'])} MHz" if ch.get("input_hz") else "no repeater input"
+                problem["text"] = (f"{freqdb.mhz(ch['freq_hz'])} MHz, {kind} and that tone is already in your list as “{twin['name']}”. "
+                                   "Edit that one instead. Channels may share a tone; they need a different frequency, input or tone.")
                 raise ValueError
             if old is None:
                 doc["channels"].append(ch)

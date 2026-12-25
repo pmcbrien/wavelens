@@ -453,6 +453,16 @@ class AdminPages(Tmp):
         self.assertIn('value="Example typo"', page)
         self.assertEqual(self.channels(), [])
 
+    def test_a_talkaround_may_share_its_repeaters_frequency_and_tone(self):
+        self.follow(self.post(do="save", name="Example repeater", freq="155.475", input="157.975", tone_type="ctcss", tone="100.0"))
+        self.follow(self.post(do="save", name="Example talkaround", freq="155.475", tone_type="ctcss", tone="100.0"))
+        self.follow(self.post(do="save", name="Example repeater 2", freq="155.575", input="158.075", tone_type="ctcss", tone="100.0"))
+        self.assertEqual(sorted(c["name"] for c in self.channels()),
+                         ["Example repeater", "Example repeater 2", "Example talkaround"])
+        page = self.post(do="save", name="Example again", freq="155.475", tone_type="ctcss", tone="100.0")[2]
+        self.assertIn("no repeater input and that tone is already in your list as “Example talkaround”", page)
+        self.assertEqual(len(self.channels()), 3)
+
     def test_a_repeat_and_a_stale_edit_are_caught(self):
         self.follow(self.post(do="save", name="First", freq="155.475"))
         self.assertIn("already in your list as “First”", self.post(do="save", name="Again", freq="155.4750")[2])
@@ -480,7 +490,7 @@ class AdminPages(Tmp):
         return self.ask("POST", "/frequencies", body, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
 
     def test_import_shows_what_it_read_before_changing_anything(self):
-        self.add(chan("Mine", "146.94", tone_type="ctcss", tone="127.3"))
+        self.add(chan("Mine", "146.94", input_hz="146.34", tone_type="ctcss", tone="127.3"))   # the same repeater
         _, _, page = self.follow(self.upload(CHIRP))
         self.assertIn("read as CHIRP CSV", page)
         self.assertIn("list.csv", page)
