@@ -127,6 +127,13 @@ class SettleTest(unittest.TestCase):
         self.assertFalse(rp.settle(lambda: {"A": str(clock["t"])}, quiet_s=4, timeout_s=10, sleep=sleep, clock=lambda: clock["t"]))
 
 
+# /proc/self/mountinfo of a Pi running from its SD card, and of one running from a USB SSD
+SD_ROOT = ("21 1 179:2 / / rw,noatime shared:1 - ext4 /dev/mmcblk0p2 rw\n"
+           "30 21 179:1 / /boot/firmware rw,relatime shared:9 - vfat /dev/mmcblk0p1 rw\n"
+           "25 21 0:23 / /run rw,nosuid shared:2 - tmpfs tmpfs rw\n")
+SSD_ROOT = SD_ROOT.replace("179:", "8:").replace("mmcblk0p", "sda")
+
+
 class FakeSys:
     """A tiny /sys/bus/usb/devices for the rescue: two controllers, a dongle on each, a port state per port."""
 
@@ -137,6 +144,8 @@ class FakeSys:
         os.makedirs(self.root)
         self.writes = []
         self.state = {"1-1": "configured", "3-1": "configured"}
+        self.files = {"/proc/self/mountinfo": SD_ROOT,       # absolute paths outside this fake sysfs
+                      "/proc/self/mounts": "/dev/mmcblk0p2 / ext4 rw,noatime 0 0\n"}
         for ctrl, buses in (("xhci-hcd.0", (1, 2)), ("xhci-hcd.1", (3, 4))):
             cdir = os.path.join(self.plat, ctrl)
             os.makedirs(os.path.join(self.plat, "driver"), exist_ok=True)
@@ -155,6 +164,28 @@ class FakeSys:
                 f.write(v + "\n")
         self.state[port] = "configured"
 
+    def plug_other(self, port, vid, pid, cls="00"):
+        """Something that is not an RTL-SDR."""
+        d = os.path.join(self.root, port)
+        os.makedirs(d, exist_ok=True)
+        for k, v in (("idVendor", vid), ("idProduct", pid), ("bDeviceClass", cls)):
+            with open(os.path.join(d, k), "w") as f:
+                f.write(v + "\n")
+        self.state[port] = "configured"
+
+    def boot_from_ssd(self, port):
+        """The Pi runs from a USB SSD on port."""
+        self.plug_other(port, "0781", "5581")
+        self.files["/proc/self/mountinfo"] = SSD_ROOT
+        for part in ("sda1", "sda2"):
+            self.files[f"/sys/class/block/{part}/dev"] = "8:%s\n" % part[-1]
+
+    def drop_ssd(self, port, state):
+        """The SSD falls off the bus while it is mounted: the mounts stay, its block devices go."""
+        self.unplug(port, state)
+        for part in ("sda1", "sda2"):
+            del self.files[f"/sys/class/block/{part}/dev"]
+
     def unplug(self, port, state):
         import shutil
         shutil.rmtree(os.path.join(self.root, port))
@@ -166,6 +197,8 @@ class FakeSys:
                 if path == rp.port_sysfs(port, self.root) + "/state":
                     return st + "\n"
             return None
+        if path.startswith(("/proc/", "/sys/")):
+            return self.files.get(path)
         try:
             with open(path) as f:
                 return f.read()
@@ -312,6 +345,125 @@ class RescueTest(unittest.TestCase):
             io = self.fs.io(self.logs); io["run"] = lambda a, t, out=out: out
             self.assertEqual(rp.PortRescue(None, io, root=self.fs.root).uhubctl_ok(), want)
 
+    PI5_PINS = ("41: a2    pu | hi // SD_CDET_N/GPIO41 = input\n"
+                "42: a2    pd | hi // USB_VBUS_EN/GPIO42 = VBUS_EN1\n"
+                "43: a2    pu | hi // USB_OC_N/GPIO43 = VBUS_OC1\n")
+
+    def pi5(self, pins=None, said=None):
+        """A rescue on a Pi 5: pinctrl knows the USB power pin. Returns it and the commands it runs."""
+        ran = []
+        io = self.fs.io(self.logs)
+        io["run"] = lambda a, t: (ran.append(a), (pins or self.PI5_PINS) if a == ["pinctrl", "get"] else "")[1]
+        if said is not None:
+            io["notify"] = said.append
+        r = rp.PortRescue(None, io, root=self.fs.root, uhubctl=False)
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+        return r, ran
+
+    def ladder(self, r, n=12):
+        """The hung dongle stays gone for n steps; returns what the rescue did."""
+        t, acts = 12, []
+        for _ in range(n):
+            acts += r.step(t)
+            t = r.gone["28984051"]["next"]
+        return acts
+
+    def cuts(self, ran):
+        return [a for a in ran if a[:2] == ["pinctrl", "set"] or (a[0] == "uhubctl" and "-a" in a)]
+
+    def test_pi5_never_cuts_power_to_a_usb_boot_drive(self):
+        """Review of 26 Dec 2026: the power pin feeds every socket, so the drive the Pi runs from went off too."""
+        said = []
+        self.fs.boot_from_ssd("2-1")
+        r, ran = self.pi5(said=said)
+        self.fs.unplug("3-1", "powered")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        acts = self.ladder(r)
+        self.assertEqual(self.cuts(ran), [])
+        self.assertEqual(acts[:3], ["relink 3-1", "reset xhci-hcd.1", "relink 3-1"])   # its controller has nothing else on it
+        self.assertEqual(len(said), 1)              # the phone is still told to replug
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 9999)
+        self.assertTrue(r.exhausted())              # and the reboot, an orderly one, may have its turn
+
+    def test_pi5_never_cuts_power_with_anything_but_dongles_on_usb(self):
+        for name, vid, pid in (("network adapter", "0bda", "8153"), ("Spotter", "303a", "1001"),
+                               ("HackRF", "1d50", "6089"), ("keyboard", "046d", "c31c")):
+            with self.subTest(name):
+                self.setUp()
+                self.fs.plug_other("1-2", vid, pid)
+                r, ran = self.pi5()
+                self.fs.unplug("3-1", "powered")
+                r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+                self.ladder(r)
+                self.assertEqual(self.cuts(ran), [])
+
+    def test_pi5_never_cuts_power_while_a_mounted_drive_is_off_the_bus(self):
+        """The boot drive itself dropped off: nothing on USB shows it, only the mount without a block device."""
+        self.fs.boot_from_ssd("2-1")
+        r, ran = self.pi5()
+        self.fs.unplug("3-1", "powered")
+        self.fs.drop_ssd("2-1", "not attached")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.ladder(r)
+        self.assertEqual(self.cuts(ran), [])
+        self.assertFalse(any(p.endswith("/unbind") for p, _ in self.fs.writes))
+
+    def test_a_dongle_behind_a_hub_still_gets_its_power_cycle(self):
+        self.fs.unplug("3-1", "not attached")
+        self.fs.plug_other("1-1", "2109", "3431", cls="09")
+        self.fs.plug("1-1.2", "28984051")
+        r, ran = self.pi5()
+        r._uhubctl = True
+        self.fs.unplug("1-1.2", "powered")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.assertEqual(self.ladder(r, 3), ["relink 1-1.2", "relink 1-1.2", "cycle 1-1.2"])
+
+    def test_pi4_hub_power_cycle_spares_a_drive_on_the_other_bus(self):
+        """A Pi 4's four sockets share one power switch: the dongle is on hub 1-1, a USB 3 drive on bus 2."""
+        self.fs.unplug("3-1", "not attached")
+        self.fs.plug_other("1-1", "2109", "3431", cls="09")
+        self.fs.plug("1-1.2", "28984051")
+        self.fs.boot_from_ssd("2-1")
+        r, ran = self.pi5()
+        r._uhubctl = True
+        self.fs.unplug("1-1.2", "powered")
+        r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.assertEqual(set(self.ladder(r)), {"relink 1-1.2"})
+        self.assertEqual(sum("not cutting USB power" in s and "0781:5581" in s for s in self.logs), 1)   # said once
+        self.assertEqual(self.cuts(ran), [])
+
+    def test_a_drive_the_kernel_is_resetting_is_not_a_stuck_dongle(self):
+        """While the kernel resets a drive (or its hub) the port says "default", like a hung dongle's: no re-link."""
+        for cls in ("00", "09"):
+            with self.subTest(cls):
+                self.setUp()
+                self.fs.plug_other("2-1", "0781", "5581", cls=cls)
+                io = self.fs.io(self.logs)
+                io["stuck"] = lambda root, read: ["2-1"]
+                r = rp.PortRescue(None, io, root=self.fs.root, uhubctl=False)
+                r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 0)
+                self.fs.state["2-1"] = "default"
+                r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+                self.assertEqual(r.gone, {})
+                self.assertEqual(r.step(60), [])
+
+    def test_a_drive_on_the_dongles_old_port_is_left_alone(self):
+        self.fs.unplug("3-1", "not attached")
+        self.fs.plug_other("3-1", "0781", "5581")
+        self.fs.state["3-1"] = "default"
+        self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
+        self.assertEqual(self.r.step(60), [])
+
+    def test_unreadable_mounts_mean_no_cut(self):
+        del self.fs.files["/proc/self/mountinfo"]
+        self.assertTrue(rp.power_cut_blocked(self.fs.root, self.fs.read))
+
+    def test_root_without_an_initramfs(self):
+        self.fs.files["/proc/self/mountinfo"] = "21 1 8:2 / / rw shared:1 - ext4 /dev/root rw\n"
+        self.assertTrue(rp.mounted_drive_lost(self.fs.read))
+        self.fs.files["/sys/dev/block/8:2/dev"] = "8:2\n"
+        self.assertFalse(rp.mounted_drive_lost(self.fs.read))
+
     def test_tells_once_after_the_ladder_and_keeps_trying(self):
         self.fs.unplug("3-1", "powered")
         self.r.remember(rp.rtl_ports(self.fs.root, self.fs.read), 1)
@@ -320,10 +472,6 @@ class RescueTest(unittest.TestCase):
             self.assertTrue(self.r.step(t)); t = self.r.gone["28984051"]["next"]
         self.assertEqual(sum("has not come back" in l for l in self.logs), 1)
         self.assertTrue(self.r.step(t))             # every 15 min from here, for good
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BootRecoveryTest(unittest.TestCase):
@@ -437,6 +585,28 @@ class BootRecoveryTest(unittest.TestCase):
         self.assertEqual(self.rec(P(wall0 + 12)).run(), "recovered")
         self.assertGreaterEqual(self.t["now"] + 1.7e9, wall0 + 12)    # it slept until the supply was steady
 
+    def test_never_resets_the_controller_a_boot_drive_is_on(self):
+        """A Pi 4 has one controller for all its sockets: unbinding it took the drive away from the running Pi."""
+        self.fs.boot_from_ssd("4-1")                      # the same controller as 3-1
+        self.assertEqual(self.rec().run(), "rebooting")   # an orderly reboot instead
+        self.assertEqual(self.resets(), [])
+        self.assertTrue(any("not resetting" in s and "0781:5581" in s for s in self.logs))
+
+    def test_resets_a_controller_the_boot_drive_is_not_on(self):
+        self.fs.boot_from_ssd("2-1")
+        self.assertEqual(self.rec().run(), "recovered")
+        self.assertEqual({v for _, v in self.resets()}, {"xhci-hcd.1"})
+
+    def test_a_working_dongle_does_not_stop_the_reset(self):
+        self.fs.plug("3-2", "99999999")                   # a reboot would drop it for longer
+        self.assertEqual(self.rec().run(), "recovered")
+
+    def test_no_reset_while_a_mounted_drive_is_off_the_bus(self):
+        self.fs.boot_from_ssd("2-1")
+        self.fs.drop_ssd("2-1", "not attached")
+        self.rec().run()
+        self.assertEqual(self.resets(), [])
+
     def test_enum_failed_ports(self):
         klog = ("usb 1-2: device not accepting address 7, error -71\n"
                 "usb 1-2: device descriptor read/64, error -110\n"
@@ -446,3 +616,47 @@ class BootRecoveryTest(unittest.TestCase):
                 "usb 1-1-port3: attempt power cycle\n"
                 "usb 3-1: device not accepting address 9, error -71\n")      # once only: a blip, not a failure
         self.assertEqual(rp.enum_failed_ports(klog), ["1-1.3", "1-2", "3-2"])
+
+    def test_no_clock_does_not_loop(self):
+        """A Pi with no battery clock boots with an old wall time: the recovery reboot's start must still hold."""
+        self.comes_back = False
+        self.assertEqual(self.rec().run(), "rebooting")
+        self.t["now"] -= 1.7e9                            # wall time back near 1970 on the next start
+        self.assertEqual(self.rec().run(), "held: this start was already the reboot for it")
+        self.assertEqual(len(self.reboots), 1)
+
+    def test_no_reboot_where_the_disk_forgets_the_stamp(self):
+        """raspi-config's Overlay File System, which the setup guide recommends in a car: the stamp is gone after the
+        reboot, so every start would reboot again."""
+        self.comes_back = False
+        self.fs.files["/proc/self/mounts"] = ("/dev/mmcblk0p2 /media/root-ro ext4 ro 0 0\n"
+                                              "overlayroot / overlay rw,lowerdir=/media/root-ro 0 0\n")
+        self.assertIn("Overlay", self.rec().run())
+        self.assertEqual(self.reboots, [])
+        self.assertTrue(self.told and "Unplug it" in self.told[-1])
+        self.assertEqual(len(self.resets()), 2)           # the controller reset is still tried
+
+    def test_survives_restart(self):
+        def on(mounts, path="/var/lib/wavelens/x.json"):
+            return rp.survives_restart(path, lambda p: mounts)
+        root = "/dev/mmcblk0p2 / ext4 rw 0 0\n"
+        self.assertTrue(on(root))
+        self.assertFalse(on("overlayroot / overlay rw 0 0\n"))
+        self.assertTrue(on("overlayroot / overlay rw 0 0\n/dev/sda3 /var/lib/wavelens ext4 rw 0 0\n"))
+        self.assertFalse(on(root + "tmpfs /var/lib tmpfs rw 0 0\n"))
+        self.assertFalse(on(None))
+
+    def test_dongle_moved_away_and_a_flaky_drive_came_up(self):
+        """28984051 now lives on another computer; the drive on port 3-2 needed a second try, and is fine or is
+        being reset by the kernel right now."""
+        self.klog = "usb 3-2: device descriptor read/64, error -71\n" * 2
+        self.fs.plug_other("3-2", "0781", "5581")
+        for state in ("configured", "default"):
+            self.fs.state["3-2"] = state
+            self.assertEqual(self.rec().run(), "no USB errors")
+        self.assertEqual(self.resets(), [])
+        self.assertEqual(self.reboots, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

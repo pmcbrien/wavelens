@@ -103,7 +103,9 @@ WAVELENS_TRUNK_DECODER=auto
 # the Pi (never in the first ten minutes after a boot, at most once every six hours). Right after power-on (a car
 # start, where the supply sags while the engine cranks) a radio that didn't come up gets its USB controller reset,
 # then one reboot if that didn't help; the boot after that reboot never reboots again, and after two that didn't
-# help it waits for a replug. 0 turns both reboots off; then the phone says to unplug the radio and plug it back in.
+# help it waits for a replug. With anything but RTL-SDRs on USB (a drive the Pi runs from, a network adapter, a
+# Spotter) power is never cut. With the Overlay File System on it never reboots for this, because it couldn't
+# remember that it had. 0 turns both reboots off; then the phone says to unplug the radio and plug it back in.
 WAVELENS_USB_REBOOT=1
 
 # Wi-Fi that locks up. Now and then the Pi's own Wi-Fi driver stops accepting any join, usually after the router

@@ -7477,12 +7477,14 @@ def usb_known_radios(present: "set[str]", path: "str | None" = None, wall: "floa
 
 
 def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | None" = None,
-               switchable: "bool | None" = None, missing: "set[str] | None" = None) -> bool:
+               switchable: "bool | None" = None, missing: "set[str] | None" = None,
+               blocked: "str | None" = None) -> bool:
     """A hung RTL-SDR drops off the bus and stays connected-but-dead until its power is cut. With a hub
     that can switch power, cut every port for five seconds (on a Pi 5 a single port can't be switched on
     its own, so the other radio blinks too) and let hotplug put the roles back, rate-limited. Without one,
-    or when power cycles didn't free it, reboot the Pi as the last resort (usb_reboot). Returns True when
-    it acted. Only counts while a radio this bridge knew is missing and the kernel keeps failing a port."""
+    when power cycles didn't free it, or when anything but RTL-SDRs is on USB (blocked: a drive the Pi runs
+    from must never lose power), reboot the Pi as the last resort (usb_reboot). Returns True when it acted.
+    Only counts while a radio this bridge knew is missing and the kernel keeps failing a port."""
     run = run or usb_helper
     if missing is None:
         present = set(usb_rtl_serials())
@@ -7512,6 +7514,14 @@ def usb_rescue(now: float, status: "str | None" = None, run=None, klog: "str | N
     if now - USB_RESCUE["seen_at"] < USB_RESCUE_AFTER_S:
         return False
     switchable = usb_switchable_hub() if switchable is None else switchable
+    if switchable and not USB_RESCUE["gave_up"]:
+        if blocked is None:
+            blocked = radio_power.power_cut_blocked() if radio_power else "can't tell what else is on USB"
+        if blocked:
+            if USB_RESCUE.get("spared") != blocked:
+                USB_RESCUE["spared"] = blocked
+                print(f"bridge: usb: not power-cycling USB to free the radio: {blocked}", file=sys.stderr)
+            switchable = False
     if switchable and not USB_RESCUE["gave_up"] and shutil.which("uhubctl"):
         tries = [t for t in USB_RESCUE["tries"] if now - t < 3600.0]
         USB_RESCUE["tries"] = tries
@@ -7572,10 +7582,11 @@ def update_running(lock: "str | None" = None, unit_active=None) -> bool:
 
 
 def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, stamp: "str | None" = None,
-               reboot=None, updating=None) -> bool:
+               reboot=None, updating=None, lasting: "bool | None" = None) -> bool:
     """Last resort for a radio stuck on USB: reboot the Pi, which always brings the port back. Off with
     WAVELENS_USB_REBOOT=0; never in the first ten minutes after a boot; at most once every six hours (the
-    time is kept on disk, so it holds across the reboot). Otherwise say once that a replug is needed."""
+    time is kept on disk, so it holds across the reboot; where the disk forgets it, never). Otherwise say
+    once that a replug is needed."""
     stamp = stamp or USB_REBOOT_STAMP
     reboot = reboot or (lambda: subprocess.Popen(["systemctl", "reboot"], start_new_session=True))
 
@@ -7599,6 +7610,10 @@ def usb_reboot(now: float, failing: "list[str]", uptime: "float | None" = None, 
         return hold("the Pi booted less than ten minutes ago", replug)
     if (updating or update_running)():               # never reboot in the middle of installing an update
         return hold("an update is being installed", replug + " (the Pi is installing an update, so it won't reboot now)")
+    if lasting is None:
+        lasting = radio_power is None or radio_power.survives_restart(stamp)
+    if not lasting:
+        return hold("its disk forgets changes at a restart (Overlay File System), so it could reboot over and over", replug)
     try:
         with open(stamp) as f:
             last = float(json.load(f).get("at", 0))

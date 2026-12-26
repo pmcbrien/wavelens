@@ -11,11 +11,14 @@ gives up, and only a replug brought it back. This module is the bridge's answer,
   settle()    at start, waits until the USB bus stops changing before the radios are planned and opened.
   PortRescue  a dongle that left the bus is brought back the ways a Pi 5 can actually do it: re-link its
               port, then reset its USB controller when no working dongle shares it, then a hub power
-              cycle where a hub can switch power. Backs off, waits for good power, never gives up.
+              cycle where a hub can switch power. Backs off, waits for good power, never gives up. Power
+              is only ever cut when RTL-SDRs are all there is on USB: never with a drive (the Pi may run from
+              it), a network adapter, a Spotter or anything else plugged in (power_cut_blocked).
   BootRecovery  a dongle that failed to come up at power-on (a car start: the supply sags while it cranks)
               is never seen by PortRescue and the bridge's reboot waits ten minutes after a boot. Right
               after a cold start, when a known dongle is missing and the kernel logged its port failing,
-              reset that USB controller, and if that doesn't bring it back, reboot once.
+              reset that USB controller (unless something that isn't an RTL-SDR is on it), and if that
+              doesn't bring it back, reboot once.
 
 Backoff keeps a tool that fails at once (its dongle gone) from being restarted every second for hours.
 Everything here takes its file and command access through small callables so the tests run anywhere.
@@ -209,6 +212,97 @@ def controller_of(port: str, root: str = "/sys/bus/usb/devices", realpath=os.pat
     return os.path.dirname(p) if p and os.path.basename(p) == f"usb{bus}" else None
 
 
+def controller_buses(ctrl: str, root: str = "/sys/bus/usb/devices", realpath=os.path.realpath) -> "list[str]":
+    """The bus numbers ("1", "2") a USB controller drives: a USB 2 and a USB 3 one for the same sockets."""
+    return [os.path.basename(p)[3:] for p in sorted(glob.glob(root + "/usb*"))
+            if os.path.dirname(realpath(p)) == ctrl]
+
+
+# ---------------------------------------------------------------- what a reset or a power cut would take down
+
+def foreign_device(port: str, root: str = "/sys/bus/usb/devices", read=None, hubs: bool = False) -> str:
+    """The "vid:pid" of the device on port when it is neither an RTL-SDR nor a hub (hubs=True: hubs count too),
+    else "". One whose ids can't be read counts ("?"): not knowing what it is is no reason to cut it off."""
+    read = read or _read
+    d = f"{root}/{port}"
+    if not os.path.isdir(d):
+        return ""
+    vid, pid = (read(d + "/idVendor") or "").strip(), (read(d + "/idProduct") or "").strip()
+    if (vid, pid) in RTL_IDS or (not hubs and (read(d + "/bDeviceClass") or "").strip() == "09"):
+        return ""
+    return f"{vid}:{pid}" if vid else "?"
+
+
+def usb_bystanders(root: str = "/sys/bus/usb/devices", read=None, buses: "list[str] | None" = None) -> "list[str]":
+    """Everything on USB that is not an RTL-SDR or a hub, as "2-1 (0781:5581)": a drive, a network adapter, a
+    Spotter, a HackRF, a keyboard. Only on the given buses when buses is set. Nothing is opened."""
+    out = []
+    for d in sorted(glob.glob(root + "/*-*")):
+        port = os.path.basename(d)
+        if ":" in port or (buses is not None and port.split("-", 1)[0] not in buses):
+            continue
+        what = foreign_device(port, root, read)
+        if what:
+            out.append(f"{port} ({what})")
+    return out
+
+
+def mounted_drive_lost(read=None) -> bool:
+    """A mounted disk the kernel no longer has a block device for: a USB drive that dropped off the bus or is
+    being reset, so usb_bystanders() can't see it. True as well when the mounts can't be read. /dev/root (a
+    root mounted without an initramfs) is looked up by its device number."""
+    read = read or _read
+    mounts = read("/proc/self/mountinfo")
+    if not mounts:
+        return True
+    for line in mounts.splitlines():
+        left, _, right = line.partition(" - ")
+        f, src = left.split(), right.split()
+        if len(f) < 3 or len(src) < 2:
+            continue
+        if re.match(r"/dev/sd[a-z]+\d*$", src[1]):
+            node = f"/sys/class/block/{src[1][5:]}/dev"
+        elif src[1] == "/dev/root":
+            node = f"/sys/dev/block/{f[2]}/dev"
+        else:
+            continue
+        if read(node) is None:
+            return True
+    return False
+
+
+# File systems whose changes are gone after a restart. "overlay" is raspi-config's Overlay File System, which the
+# setup guide recommends for a Pi in a car.
+FORGETS = ("overlay", "tmpfs", "ramfs", "aufs", "squashfs")
+
+
+def survives_restart(path: str, read=None) -> bool:
+    """Whether a file written at path is still there after a restart, by the file system it lands on. A reboot that
+    is only allowed once must not be started where its mark is lost: every start would reboot again. False when it
+    can't be told."""
+    path, best, kind = os.path.realpath(path), -1, ""
+    for line in ((read or _read)("/proc/self/mounts") or "").splitlines():
+        f = line.split()
+        if len(f) < 3:
+            continue
+        at = f[1].replace("\\040", " ")
+        if (path == at or path.startswith(at.rstrip("/") + "/")) and len(at) >= best:    # the last mount on a place wins
+            best, kind = len(at), f[2]
+    return bool(kind) and kind not in FORGETS
+
+
+def power_cut_blocked(root: str = "/sys/bus/usb/devices", read=None) -> str:
+    """Why USB power must not be cut now, or "" when RTL-SDRs (and hubs) are all it would reach. Looks at the
+    whole of USB, not one hub: a Pi 4 and a Pi 5 switch all their sockets together whatever their hubs claim
+    (a Pi 4 dongle is on hub 1-1, a USB 3 drive beside it on hub 2), and so do many cheap hubs."""
+    others = usb_bystanders(root, read)
+    if others:
+        return "something else is on USB: " + ", ".join(others)
+    if mounted_drive_lost(read):
+        return "a mounted drive may be on USB"
+    return ""
+
+
 # A port in one of these states has nothing stuck on it: either a working device or an empty socket.
 PORT_FINE = ("configured", "suspended")
 PORT_EMPTY = ("not attached", "")
@@ -237,7 +331,8 @@ class PortRescue:
         each one at a growing interval (10 s, 30 s, 2, 5, then every 15 min):
           1. re-link the port (sysfs disable 1 -> 0): the hub resets the link, like a replug of data
           2. reset its USB controller (driver unbind/bind) — only when no dongle that works shares it
-          3. power-cycle the hub with uhubctl — only where a hub can switch port power (not a Pi 5's own)
+          3. power-cycle the hub with uhubctl — only where a hub can switch port power (not a Pi 5's own), and
+             never while anything but RTL-SDRs is on USB (power_cut_blocked): a re-link instead
       - its port is empty ("not attached"): someone unplugged it, or it is too dead to show; one
         re-link every 5 min, nothing heavier.
 
@@ -287,7 +382,9 @@ class PortRescue:
         self.present = set(ports)
         # a port stuck mid-enumeration that no remembered dongle accounts for (it dropped before we started)
         taken = {self.seen.get(sn) for sn in self.gone if not sn.startswith("@")}
-        stuck = set(self.stuck(self.root, self.read))
+        # (not a port whose device is still there and isn't a dongle: a drive, or the hub it is on, looks the same
+        # while the kernel resets it, and a re-link would drop it)
+        stuck = {p for p in self.stuck(self.root, self.read) if not foreign_device(p, self.root, self.read, hubs=True)}
         for port in stuck - taken - set(ports.values()):
             key = "@" + port
             if key not in self.gone:
@@ -332,8 +429,8 @@ class PortRescue:
                 continue
             port = self.seen.get(sn, "")
             state = self.port_state(port)
-            if state in PORT_FINE:
-                # something works on that port: a different device, or this one under a new path
+            if state in PORT_FINE or foreign_device(port, self.root, self.read, hubs=True):
+                # that port has something else on it now: a different device, or this one under a new path
                 g["next"] = now + self.EVERY_S
                 continue
             g["tries"] += 1
@@ -346,7 +443,8 @@ class PortRescue:
             if rung == 1:
                 act = self._reset_controller(sn, port)
             elif rung == 2 and "." in port and self.uhubctl_ok():
-                act = self._hub_cycle(sn, port)
+                if self._may_cut(sn, g):
+                    act = self._hub_cycle(sn, port)
             acts.append(act or self._relink(sn, port))
             i = g["tries"]
             g["next"] = now + (self.LADDER_S[i] if i < len(self.LADDER_S) else self.EVERY_S)
@@ -388,6 +486,14 @@ class PortRescue:
         self.log(f"usb: {_who(sn)} missing from {port} (port says {self.port_state(port) or '?'}): re-linking the port")
         return f"relink {port}"
 
+    def _may_cut(self, sn: str, g: dict) -> bool:
+        """Whether USB power may be cut for sn now; says why not once per dongle."""
+        why = power_cut_blocked(self.root, self.read)
+        if why and not g.get("spared"):
+            g["spared"] = True
+            self.log(f"usb: not cutting USB power to free {_who(sn)}: {why}")
+        return not why
+
     def _reset_controller(self, sn: str, port: str) -> "str | None":
         """Unbind and rebind the xHCI controller the port hangs off. A Pi 5 has two, one per pair of
         ports; with a dongle in each pair this resets only the stuck one's. Skipped when anything else
@@ -395,11 +501,9 @@ class PortRescue:
         ctrl = controller_of(port, self.root, self.realpath)
         if not ctrl:
             return None
-        buses = [os.path.basename(p)[3:] for p in glob.glob(self.root + "/usb*")
-                 if os.path.dirname(self.realpath(p)) == ctrl]
-        others = [os.path.basename(d) for b in buses for d in glob.glob(f"{self.root}/{b}-*")
-                  if ":" not in os.path.basename(d)]
-        if others:
+        others = [os.path.basename(d) for b in controller_buses(ctrl, self.root, self.realpath)
+                  for d in glob.glob(f"{self.root}/{b}-*") if ":" not in os.path.basename(d)]
+        if others or mounted_drive_lost(self.read):
             return None
         drv = self.realpath(ctrl + "/driver")
         name = os.path.basename(ctrl)
@@ -465,11 +569,13 @@ class BootRecovery:
     enumerate this boot (an unplugged dongle logs nothing, so one taken out on purpose never triggers this):
       1. wait for the supply to be steady (up to a minute),
       2. reset the USB controller(s) those ports are on (driver unbind / bind: the same re-enumeration a
-         reboot does, a few seconds, and nothing has started streaming yet), then let the bus settle,
+         reboot does, a few seconds), then let the bus settle. Not a controller with anything but RTL-SDRs on
+         it: a Pi 4 has one for all its sockets, and unbinding it takes a USB boot drive away from the running
+         system. A dongle that works may be on it: the reboot this saves would drop that one for longer,
       3. still missing: reboot once. The boot that reboot leads to never reboots again (STAMP's "pending"), and
          after FAILS_MAX recovery reboots in a row that didn't help (the dongle or its port is dead) it only says
-         to replug, until every known dongle is seen again. Never during an update; never with
-         WAVELENS_USB_REBOOT=0.
+         to replug, until every known dongle is seen again. Never during an update, with WAVELENS_USB_REBOOT=0,
+         or where the disk forgets the stamp at a restart (Overlay File System): that would reboot at every start.
     io: read, write, run, sleep, clock, realpath, log, notify, reboot, uptime, updating, env, ports, known, wall."""
 
     BOOT_WINDOW_S = 300.0      # only within five minutes of power-on: a bridge restarted later is not a cold start
@@ -525,6 +631,14 @@ class BootRecovery:
         except OSError:
             return False
 
+    def _working(self, port: str) -> bool:
+        """Whether something is plugged in and up on port now. A port that failed at first and then came up
+        (another device, or one that only needed a second try) is no sign of a missing dongle: a dongle moved to
+        another computer plus a flaky drive must not reset the controller or reboot the Pi."""
+        d = port_sysfs(port, self.root)
+        return bool(foreign_device(port, self.root, self.read, hubs=True)
+                    or (d and (self.read(d + "/state") or "").strip() in PORT_FINE))
+
     def _missing(self) -> "tuple[dict, set]":
         present = self.ports()
         return present, set(self.known(set(present))) - set(present)
@@ -537,7 +651,9 @@ class BootRecovery:
         st = self._stamp()
         wall = self.wall()
         # this boot is the recovery reboot's (and the Pi wasn't left off for a long time in between)
-        after_reboot = st["pending"] and 0 <= wall - st["at"] < self.REBOOT_GAP_S
+        # A Pi with no battery clock (and no network yet) can boot with a wall time earlier than the stamp, so a
+        # clock that went backwards counts as this same boot too: otherwise every start would reboot again.
+        after_reboot = st["pending"] and wall - st["at"] < self.REBOOT_GAP_S
         present, missing = self._missing()
         if not missing:
             if st["pending"] or st["fails"] or st["missing"]:
@@ -545,8 +661,9 @@ class BootRecovery:
             return "all here"
         klog = self.run_cmd(["journalctl", "-k", "-b", "-o", "cat", "--no-pager"], 10.0) or ""
         on = set(present.values())
-        failing = [p for p in enum_failed_ports(klog) if p not in on]
-        failing += [p for p in stuck_ports(self.root, self.read) if p not in failing and p not in on]
+        failing = [p for p in enum_failed_ports(klog) if p not in on and not self._working(p)]
+        failing += [p for p in stuck_ports(self.root, self.read)
+                    if p not in failing and p not in on and not self._working(p)]
         if not failing:
             if st["pending"]:
                 self._save(pending=False)
@@ -554,7 +671,7 @@ class BootRecovery:
                      "come up: it isn't plugged in, so nothing to do")
             return "no USB errors"
         self.log(f"usb: at power-on RTL-SDR {', '.join(sorted(missing))} didn't come up (the kernel gave up on USB "
-                 f"port {', '.join(failing)}); resetting the USB controller to bring it back")
+                 f"port {', '.join(failing)}); trying to bring it back")
         # 1. a steady supply first: a reset during the dip just fails again (power_watch keeps Power current)
         t0 = self.clock()
         while self.power is not None and not self.power.ok_for(5.0, self.wall()) and self.clock() - t0 < self.POWER_WAIT_S:
@@ -569,6 +686,11 @@ class BootRecovery:
                 continue
             drv = self.realpath(ctrl + "/driver")
             name = os.path.basename(ctrl)
+            others = usb_bystanders(self.root, self.read, controller_buses(ctrl, self.root, self.realpath))
+            if others or mounted_drive_lost(self.read):
+                self.log(f"usb: not resetting USB controller {name}: "
+                         + (f"something else is on it: {', '.join(others)}" if others else "a mounted drive may be on it"))
+                continue
             if drv and self.write(drv + "/unbind", name):
                 self.sleep(2.0)
                 self.write(drv + "/bind", name)
@@ -602,10 +724,11 @@ class BootRecovery:
             return hold(f"{st['fails']} reboots in a row didn't bring it back; it needs a replug or a new dongle")
         if self.updating():
             return hold("an update is being installed")
+        if not survives_restart(self.stamp, self.read):
+            return hold("its disk forgets changes at a restart (Overlay File System), so it could reboot over and over")
         if not self._save(at=wall, pending=True, missing=sorted(missing)):
             return hold("can't record the reboot")
-        self.log(f"usb: RTL-SDR {', '.join(sorted(missing))} still missing after the controller reset; rebooting the "
-                 "Pi once to bring it back")
+        self.log(f"usb: RTL-SDR {', '.join(sorted(missing))} still missing; rebooting the Pi once to bring it back")
         try:
             os.sync()
         except (OSError, AttributeError):

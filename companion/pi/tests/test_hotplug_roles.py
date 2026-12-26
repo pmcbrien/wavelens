@@ -112,14 +112,14 @@ class UsbRescue(unittest.TestCase):
         self.updating = False
         b.usb_reboot = lambda now, failing, **k: real(now, failing, uptime=k.get("uptime", 3600.0), stamp=self.stamp,
                                                       reboot=k.get("reboot") or (lambda: self.reboots.append(now)),
-                                                      updating=lambda: self.updating)
+                                                      updating=lambda: self.updating, lasting=k.get("lasting", True))
 
     def run_(self, cmd):
         self.cmds.append(cmd)
         return ""
 
-    def rescue(self, t, status=HUNG, klog=KLOG_HUNG, switchable=True, missing=GONE):
-        return self.b.usb_rescue(t, status, self.run_, klog=klog, switchable=switchable, missing=missing)
+    def rescue(self, t, status=HUNG, klog=KLOG_HUNG, switchable=True, missing=GONE, blocked=""):
+        return self.b.usb_rescue(t, status, self.run_, klog=klog, switchable=switchable, missing=missing, blocked=blocked)
 
     def test_hung_port_found_unplugged_ignored(self):
         self.assertEqual(self.b.usb_stuck_hubs(HUNG), ["1"])
@@ -136,6 +136,21 @@ class UsbRescue(unittest.TestCase):
         self.assertFalse(self.rescue(1040.0))          # within the two-minute gap
         self.assertTrue(self.rescue(1200.0))
         self.assertEqual(self.reboots, [])
+
+    def test_never_power_cycles_with_a_drive_on_usb(self):
+        """The cycle switches every hub off: a USB drive the Pi runs from must not be on one. Reboot instead."""
+        why = "something else is on USB: 2-1 (0781:5581)"
+        for t in (1000.0, 1011.0, 1060.0, 1110.0):
+            self.assertFalse(self.rescue(t, blocked=why))
+        self.assertTrue(self.rescue(1121.0, blocked=why))
+        self.assertEqual(self.cmds, [])
+        self.assertEqual(self.reboots, [1121.0])
+
+    def test_asks_what_else_is_on_usb_before_a_power_cycle(self):
+        with mock.patch.object(self.b.radio_power, "power_cut_blocked", lambda: "a mounted drive may be on USB"):
+            self.rescue(1000.0, blocked=None)
+            self.assertFalse(self.rescue(1011.0, blocked=None))
+        self.assertEqual(self.cmds, [])
 
     def test_gives_up_on_power_cycles_then_reboots(self):
         t = 1000.0
@@ -208,6 +223,12 @@ class UsbRescue(unittest.TestCase):
         self.assertEqual(self.reboots, [])
         self.assertIn("update", self.b.USB_RESCUE["held"])
         self.assertFalse(os.path.exists(self.stamp))
+
+    def test_no_reboot_where_the_disk_forgets_it(self):
+        """With the Overlay File System the six-hour mark is gone after the reboot: it would reboot over and over."""
+        self.assertFalse(self.b.usb_reboot(1000.0, ["3-2"], lasting=False))
+        self.assertEqual(self.reboots, [])
+        self.assertIn("Overlay", self.b.USB_RESCUE["held"])
 
     def test_failed_reboot_leaves_rescue_on(self):
         def boom():
