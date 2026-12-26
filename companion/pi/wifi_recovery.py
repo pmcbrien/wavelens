@@ -18,8 +18,9 @@ nothing but ask NetworkManager for the state.
 
 What stops it looping: every step needs fresh refusals logged after the step before it; driver reloads are rationed
 (repeated reloads have left this chip dead until its power was cut, openwrt/openwrt issue 23069); and the restart is
-marked on disk and not allowed again until Wi-Fi has worked for hours. All times are CLOCK_MONOTONIC, because a Pi
-with no Wi-Fi has no clock to trust.
+marked on disk and not allowed again until Wi-Fi has worked for hours. Where the disk forgets changes at a restart
+(raspi-config's Overlay File System) the mark would be gone too, so there it never restarts. All times are
+CLOCK_MONOTONIC, because a Pi with no Wi-Fi has no clock to trust.
 
 Bluetooth is a separate part of the chip with its own driver, so the phone's link stays up through 1 and 2.
 WAVELENS_WIFI_RECOVERY=0 turns all of this off, "norestart" leaves out step 3.
@@ -84,6 +85,7 @@ class WifiRecovery:
     RELOAD_GAP_S = 3600.0      # driver reloads: at most one an hour and RELOAD_MAX a day
     RELOAD_MAX = 3
     MIN_UPTIME_S = 600.0       # never restart a Pi that only just started
+    REBOOT_WAIT_S = 180.0      # still running this long after asking for the restart: it isn't coming
     GOOD_S = 6 * 3600.0        # connected this long: the restart may be used again if it ever comes to that
     RUN_STATE = "/run/wavelens/wifi-recovery.json"           # gone at a restart, kept when only the bridge restarts
     REBOOT_MARK = "/var/lib/wavelens/wifi-recovery-restart"
@@ -106,13 +108,14 @@ class WifiRecovery:
         self.uptime = io.get("uptime", time.monotonic)
         self.updating = io.get("updating", lambda: False)
         self.linked = io.get("linked", lambda: False)
+        self.lasting = io.get("lasting", survives_restart)
         self.begin = io.get("begin", lambda: True)
         self.end = io.get("end", lambda: None)
         self.run_state = run_state or self.RUN_STATE
         self.mark = reboot_mark or self.REBOOT_MARK
         self.asked = None                 # when a join from the app last met a refusing driver
         self.good_since = None            # connected without a break since
-        self.rebooting = False
+        self.reboot_at = None             # when the restart was asked for
         self.held = ""
         self.told = False                 # the phone was told that resetting didn't help
         # level: steps taken in this lockup. since: when it was first seen. after: when the last step ended.
@@ -173,7 +176,15 @@ class WifiRecovery:
             self._put_back(self.st["iface"])
             self._save(open=False, after=self.clock())
             return None
-        if not self.on or self.rebooting:
+        if not self.on:
+            return None
+        if self.reboot_at is not None:
+            if now - self.reboot_at < self.REBOOT_WAIT_S:
+                return None
+            # Accepted and then held off (a blocked shutdown). The mark stays, so it is not asked for again.
+            self.reboot_at = None
+            self._save(level=self.st["level"] + 1, after=now)
+            self.log("wifi: the restart didn't happen; going on without it")
             return None
         devs = self._devices()
         if devs is None:
@@ -263,6 +274,8 @@ class WifiRecovery:
         """"" when the Pi may be restarted for this, else why not."""
         if not self.may_restart:
             return "WAVELENS_WIFI_RECOVERY=norestart"
+        if not self.lasting(self.mark):
+            return "its disk forgets changes at a restart (Overlay File System), so it could restart over and over"
         if os.path.exists(self.mark):
             return "it was already restarted for this and Wi-Fi hasn't worked for long since"
         if wired:
@@ -348,7 +361,7 @@ class WifiRecovery:
             self._save(level=self.st["level"] + 1, after=now)
             self.log(f"wifi: couldn't start the restart ({type(e).__name__})")
             return None
-        self.rebooting = True
+        self.reboot_at = now
         return "restart"
 
     def watch(self) -> None:
@@ -380,6 +393,31 @@ def _run(argv: "list[str]", timeout: float) -> "tuple[int, str]":
         except OSError:
             pass
         return 124, ""
+
+
+# File systems whose changes are gone after a restart. "overlay" is raspi-config's Overlay File System.
+FORGETS = ("overlay", "tmpfs", "ramfs", "aufs", "squashfs")
+
+
+def survives_restart(path: str, mounts: "str | None" = None) -> bool:
+    """Whether a file written at path will still be there after a restart, by the file system it lands on. False when
+    that can't be told: the caller is about to rely on it."""
+    if mounts is None:
+        try:
+            with open("/proc/self/mounts") as f:
+                mounts = f.read()
+        except OSError:
+            return False
+    path = os.path.realpath(path)
+    best, kind = -1, ""
+    for line in mounts.splitlines():
+        f = line.split()
+        if len(f) < 3:
+            continue
+        at = f[1].replace("\\040", " ")
+        if (path == at or path.startswith(at.rstrip("/") + "/")) and len(at) >= best:       # the last mount on a place wins
+            best, kind = len(at), f[2]
+    return bool(kind) and kind not in FORGETS
 
 
 def _listdir(path: str) -> "list[str]":

@@ -34,6 +34,8 @@ class FakePi:
         self.connected = fault is None
         self.wired = self.phone = self.update = self.busy = self.radio_off = False
         self.comes_back = True          # the chip answers after its driver is loaded again
+        self.lasting = True             # the disk keeps the restart mark
+        self.held_off = False           # the restart is accepted and then never happens
         self.reboots = self.recovered = 0
         self.mode = mode
         self.start()
@@ -45,6 +47,7 @@ class FakePi:
             "realpath": self.realpath, "listdir": self.listdir, "log": self.logs.append, "notify": self.said.append,
             "recovered": self.on_recovered, "reboot": self.reboot, "uptime": lambda: self.t - self.boot_at,
             "updating": lambda: self.update, "linked": lambda: self.phone, "begin": lambda: not self.busy,
+            "lasting": lambda path: self.lasting,
         }, run_state=os.path.join(self.tmp, "run", "state.json"), reboot_mark=os.path.join(self.tmp, "lib", "mark"))
 
     def on_recovered(self):
@@ -126,9 +129,9 @@ class FakePi:
         self.t += 40.0
         self.next_try = self.t
         self.journal, self.connected, self.exists, self.loaded = [], False, True, True
-        path = os.path.join(self.tmp, "run", "state.json")
-        if os.path.exists(path):
-            os.remove(path)
+        for path in [os.path.join(self.tmp, "run", "state.json")] + ([] if self.lasting else [os.path.join(self.tmp, "lib", "mark")]):
+            if os.path.exists(path):
+                os.remove(path)
         self.start()
 
     def watch(self, seconds):
@@ -138,7 +141,7 @@ class FakePi:
             act = self.w.step(self.t - self.boot_at)
             if act:
                 out.append((self.t, act))
-            if act == "restart":
+            if act == "restart" and not self.held_off:
                 self.power_cycle()
             self.pass_time(30.0)
         return out
@@ -273,6 +276,38 @@ class WifiRecoveryTest(unittest.TestCase):
         p.watch(2 * 3600)
         self.assertEqual(p.reboots, 2)
         self.assertTrue(p.connected)
+
+    def test_never_restarts_where_the_disk_forgets(self):
+        """raspi-config's Overlay File System: the mark would be gone after the restart, and the next one would follow
+        20 minutes later, for ever (QA review, 26 Dec 2026)."""
+        p = self.pi()
+        p.lasting = False
+        steps = p.watch(86400)
+        self.assertEqual(p.reboots, 0)
+        self.assertEqual(self.names(steps)[:2], ["reset", "reload"])       # the resets still run
+        self.assertTrue(any("Overlay File System" in s for s in p.logs))
+        self.assertEqual(sum("unplug" in s for s in p.said), 1)
+
+    def test_which_disks_forget(self):
+        plain = "/dev/mmcblk0p2 / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/mmcblk0p1 /boot/firmware vfat rw 0 0\n"
+        overlay = "overlayroot / overlay rw,lowerdir=/x,upperdir=/y 0 0\n/dev/mmcblk0p2 /media/root-ro ext4 ro 0 0\n"
+        mark = wr.WifiRecovery.REBOOT_MARK
+        self.assertTrue(wr.survives_restart(mark, plain))
+        self.assertFalse(wr.survives_restart("/run/x", plain))
+        self.assertTrue(wr.survives_restart("/running/x", plain))          # not under /run
+        self.assertFalse(wr.survives_restart(mark, overlay))
+        self.assertTrue(wr.survives_restart(mark, overlay + "/dev/sda1 /var/lib/wavelens ext4 rw 0 0\n"))
+        self.assertFalse(wr.survives_restart(mark, plain + "overlay / overlay rw 0 0\n"))       # mounted over it
+        self.assertFalse(wr.survives_restart(mark, ""))                    # can't tell: don't rely on it
+
+    def test_a_restart_that_is_held_off_does_not_stop_the_resets(self):
+        p = self.pi()
+        p.held_off = True
+        steps = self.names(p.watch(6 * 3600))
+        self.assertEqual(steps[:3], ["reset", "reload", "restart"])
+        self.assertEqual(p.reboots, 1)                                     # asked for once, not every half hour
+        self.assertIn("reset", steps[3:])
+        self.assertIn("wifi: the restart didn't happen; going on without it", p.logs)
 
     def test_a_restart_that_cannot_be_recorded_does_not_happen(self):
         p = self.pi()

@@ -112,5 +112,6 @@ WAVELENS_USB_REBOOT=1
 # moved the Pi between access points; retrying never clears it. The bridge notices (only while Wi-Fi is down, and
 # only when the driver itself refuses, never for a wrong password or a network out of range), resets the interface,
 # then reloads the driver, then restarts the Pi once: never while a phone is connected or the Pi has a cable, and
-# not again until Wi-Fi has worked for six hours. norestart leaves the restart out; 0 turns all of it off.
+# not again until Wi-Fi has worked for six hours. With the Overlay File System on it never restarts, because the Pi
+# couldn't remember that it already had. norestart leaves the restart out; 0 turns all of it off.
 WAVELENS_WIFI_RECOVERY=1
