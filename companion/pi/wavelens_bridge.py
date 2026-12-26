@@ -6792,11 +6792,17 @@ def _serve_listen(req: tuple, gen: int) -> None:
                     muted = (TRUNK.get("tg_lock") and tg and tg != TRUNK["tg_lock"]) or (tg in TRUNK.get("tg_avoid") or set()) \
                         or tg_muted_by_category(tg, cat) \
                         or (not tg and tg_unknown_muted())
-                    LISTEN["mute"] = bool(muted)
+                    # Kept on this decoder, not in LISTEN: a mute left behind by the call that was on when
+                    # another channel was picked silenced that channel too (Weather, 25 Dec 2026).
+                    p.muted = bool(muted)
                     if muted and "· muted" not in call:
                         call += " · muted"
-                    if LISTEN["call"] != call:                  # a new call: say so once, not every frame
+                    with LISTEN_CV:
+                        if LISTEN["gen"] != gen:
+                            break                               # retuned during this look: not the new channel's call
+                        new_call = LISTEN["call"] != call
                         LISTEN["call"] = call
+                    if new_call:                                # say so once, not every frame
                         if tg:
                             seen = TRUNK.setdefault("tg_seen", [])
                             if not seen or seen[-1][1] != tg or now - seen[-1][0] > 30:
@@ -6809,7 +6815,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                     trunk_mark_called(mhz, mode, now)
                 elif LISTEN["call"]:                            # the call ended
                     LISTEN["call"] = ""
-                    LISTEN["mute"] = False
+                    p.muted = False
                     listen_status(f"on the control channel {mhz:.4f} MHz, waiting for a call")
                 if not active and LISTEN.get("blocked") and LISTEN["detected"] \
                         and any(now - at < 8.0 for at, _, _ in (getattr(p, "active", None) or {}).values()):
@@ -6819,7 +6825,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                     # a conventional channel and paying the seconds it takes to come back.
                     LISTEN["call_at"] = now
                     trunk_mark_called(mhz, mode, now)
-                if mode in TRUNK_GROUPS_MODES and LISTEN["detected"] and (not active or LISTEN["mute"]) \
+                if mode in TRUNK_GROUPS_MODES and LISTEN["detected"] and (not active or getattr(p, "muted", False)) \
                         and now - LISTEN.get("blocked_at", now) > 20.0:
                     # The filter (or the system's name, and with it its talkgroup list) changed since the
                     # decoder started: it is restarted with the new skip list, between wanted calls, and
@@ -7026,7 +7032,7 @@ def _serve_listen(req: tuple, gen: int) -> None:
                 LISTEN["last_audio"] = time.time()
                 if LISTEN["detected"] in ("POCSAG", "FLEX"):
                     continue                 # pager data: nothing to hear; the pages go as lines
-                if LISTEN.get("mute"):
+                if getattr(p, "muted", False):
                     continue                 # TG lock / avoid: the call is shown but not heard
                 LISTEN["seq"] = (LISTEN["seq"] + 1) & 0xFF
                 try:
