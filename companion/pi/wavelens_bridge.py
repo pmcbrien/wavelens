@@ -87,6 +87,10 @@ try:
 except ImportError:                  # an install that predates it
     radio_power = None
 try:
+    import wifi_recovery             # noqa: E402  reset a stuck Wi-Fi driver (companion/pi/wifi_recovery.py)
+except ImportError:                  # an install that predates it
+    wifi_recovery = None
+try:
     import audioop                   # C-speed mixing/resampling; gone in Python 3.13 (the Pi images have it)
 except ImportError:
     audioop = None
@@ -894,6 +898,9 @@ def net_check(ssid, psk) -> str:
 
 def net_explain(rc: int, text: str, ssid: str, psk: str) -> str:
     """nmcli's failure in plain words, with the password never repeated."""
+    stuck = net_stuck_reason(ssid)
+    if stuck:
+        return stuck
     if psk:
         text = text.replace(psk, "(password)")
     low = text.lower()
@@ -1111,6 +1118,46 @@ def net_join(ssid: str, psk: str, hidden: bool = False, backup: bool = False) ->
         msg = net_explain(rc, text, ssid, psk)
         print(f"bridge: wifi: join {ssid!r} failed (nmcli {rc})", file=sys.stderr)
         net_report(msg=msg, ok=False)
+
+
+# A Wi-Fi driver that locked up (wifi_recovery.py): noticed and reset by itself, whether or not Wi-Fi set-up from
+# the app is on. It takes the same one-at-a-time lock as a join, so the two never run together.
+def _wifi_begin() -> bool:
+    with NET["lock"]:
+        if NET["busy"]:
+            return False
+        NET["busy"] = "reset"
+        return True
+
+
+def _wifi_end() -> None:
+    with NET["lock"]:
+        NET["busy"] = ""
+
+
+def _wifi_recovered() -> None:
+    _ADMIN["at"] = 0.0                                   # the admin page's address may have changed
+    hello()
+
+
+WIFI = (wifi_recovery.WifiRecovery(os.environ.get("WAVELENS_WIFI_RECOVERY", "1"), {
+    "log": lambda s: print("bridge: " + s, file=sys.stderr),
+    "notify": lambda s: emit({"t": "status", "msg": s, "band": state["band"], "mode": state["mode"]}),
+    "recovered": _wifi_recovered,
+    "updating": lambda: update_running(),
+    "linked": lambda: bool(state["linked"]),
+    "begin": _wifi_begin, "end": _wifi_end,
+}) if wifi_recovery else None)
+
+
+def net_stuck_reason(ssid: str) -> str:
+    """Why a join failed when the Pi's own driver refused it, else "". nmcli says "network could not be found" then,
+    which sent the owner looking at the router and the password (25 Dec 2026)."""
+    if WIFI is None or not WIFI.refusing():
+        return ""
+    return (f"Couldn't join {ssid}: the Scanner's own Wi-Fi is stuck. It isn't the password or the signal. "
+            + ("The Scanner is resetting its Wi-Fi; try again in about three minutes." if WIFI.resetting()
+               else "Unplug the Scanner for ten seconds, plug it back in and try again."))
 
 
 NET_RESCAN_WAIT_S = 2.0
@@ -8709,6 +8756,8 @@ def main() -> None:
         CAPS.append("net")           # the phone may set this computer's Wi-Fi over the link
         CAPS.append("netsaved")      # … and list, forget and order its saved networks, with backups ({"c":"net","v":"order"})
         threading.Thread(target=net_watch, name="net-watch", daemon=True).start()
+    if WIFI is not None and WIFI.on and shutil.which("nmcli"):
+        threading.Thread(target=WIFI.watch, name="wifi-recovery", daemon=True).start()
     if can_rename():
         CAPS.append("rename")                  # the app shows its Rename button
     globals()["PORTAPACK_TTY"] = a.portapack_port

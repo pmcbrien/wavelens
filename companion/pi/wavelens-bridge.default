@@ -105,3 +105,10 @@ WAVELENS_TRUNK_DECODER=auto
 # then one reboot if that didn't help; the boot after that reboot never reboots again, and after two that didn't
 # help it waits for a replug. 0 turns both reboots off; then the phone says to unplug the radio and plug it back in.
 WAVELENS_USB_REBOOT=1
+
+# Wi-Fi that locks up. Now and then the Pi's own Wi-Fi driver stops accepting any join, usually after the router
+# moved the Pi between access points; retrying never clears it. The bridge notices (only while Wi-Fi is down, and
+# only when the driver itself refuses, never for a wrong password or a network out of range), resets the interface,
+# then reloads the driver, then restarts the Pi once: never while a phone is connected or the Pi has a cable, and
+# not again until Wi-Fi has worked for six hours. norestart leaves the restart out; 0 turns all of it off.
+WAVELENS_WIFI_RECOVERY=1

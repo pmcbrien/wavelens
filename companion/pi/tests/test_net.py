@@ -218,6 +218,34 @@ class NetTest(unittest.TestCase):
         finally:
             self.b.NET["busy"] = ""
 
+    def test_a_stuck_driver_is_not_called_out_of_range(self):
+        """25 Dec 2026: the Pi's driver refused every join, and the phone said the network couldn't be found."""
+        b = self.b
+        self.join_rc, self.join_out = 4, "Error: Connection activation failed: The Wi-Fi network could not be found"
+        saved = (b.WIFI.refusing, b.WIFI.on)
+        self.addCleanup(lambda: (setattr(b.WIFI, "refusing", saved[0]), setattr(b.WIFI, "on", saved[1])))
+        b.WIFI.refusing = lambda: True
+        self.run_cmd({"c": "net", "v": "join", "ssid": "Example Home", "psk": PASSWORD})
+        self.assertFalse(self.sent[-1]["ok"])
+        self.assertIn("own Wi-Fi is stuck", self.sent[-1]["msg"])
+        self.assertIn("resetting its Wi-Fi", self.sent[-1]["msg"])
+        b.WIFI.on = False
+        self.run_cmd({"c": "net", "v": "join", "ssid": "Example Home", "psk": PASSWORD})
+        self.assertIn("Unplug the Scanner", self.sent[-1]["msg"])
+        b.WIFI.refusing = lambda: False
+        self.run_cmd({"c": "net", "v": "join", "ssid": "Example Home", "psk": PASSWORD})
+        self.assertNotIn("stuck", self.sent[-1]["msg"])
+
+    def test_a_reset_and_a_join_never_run_together(self):
+        b = self.b
+        self.assertTrue(b._wifi_begin())
+        self.assertFalse(b._wifi_begin())
+        b.net_command({"c": "net", "v": "join", "ssid": "Example Home", "psk": PASSWORD})
+        self.assertEqual(self.sent[-1]["busy"], "reset")
+        self.assertEqual(self.calls, [])
+        b._wifi_end()
+        self.assertEqual(b.NET["busy"], "")
+
     def test_switched_off(self):
         self.b.NET_ON = False
         self.run_cmd({"c": "net", "v": "join", "ssid": "Example Home", "psk": PASSWORD})
